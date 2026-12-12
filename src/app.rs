@@ -59,6 +59,7 @@ struct SearchResult {
     title: String,
     subtitle: String,
     badge: String,
+    section: &'static str,
     score: i64,
     kind: ResultKind,
 }
@@ -404,6 +405,7 @@ impl RaycastApp {
                 title: format!("= {calc_result}"),
                 subtitle: format!("Copy result of \"{q}\" to clipboard"),
                 badge: "Calculator".into(),
+                section: "",
                 score: i64::MAX,
                 kind: ResultKind::Calculator {
                     result: calc_result,
@@ -418,7 +420,7 @@ impl RaycastApp {
             let key = AppStore::key_for_path(&app.path);
             let (total_usage, query_usage) = self.store.usage_for_key(&key, q);
             let base_score = if q.is_empty() {
-                Some(50)
+                Some(0)
             } else {
                 self.matcher.fuzzy_match(&app.name, q)
             };
@@ -428,15 +430,21 @@ impl RaycastApp {
                 } else {
                     app.category.clone()
                 };
+                let (section, score) = if q.is_empty() {
+                    if total_usage > 0 {
+                        ("Most Used", 1_000_000 + total_usage as i64)
+                    } else {
+                        ("A–Z", 0)
+                    }
+                } else {
+                    ("", score_with_usage(base, total_usage, query_usage))
+                };
                 results.push(SearchResult {
                     title: app.name.clone(),
                     subtitle: app.path.display().to_string(),
                     badge,
-                    score: if q.is_empty() {
-                        base + (total_usage as i64 * 100)
-                    } else {
-                        score_with_usage(base, total_usage, query_usage)
-                    },
+                    section,
+                    score,
                     kind: ResultKind::App {
                         path: app.path.clone(),
                     },
@@ -448,7 +456,7 @@ impl RaycastApp {
             let key = AppStore::key_for_builtin(cmd.id);
             let (total_usage, query_usage) = self.store.usage_for_key(&key, q);
             let base_score = if q.is_empty() {
-                Some(40)
+                Some(0)
             } else {
                 self.matcher.fuzzy_match(cmd.title, q).or_else(|| {
                     self.matcher
@@ -457,10 +465,14 @@ impl RaycastApp {
                 })
             };
             if let Some(base) = base_score {
-                let score = if q.is_empty() {
-                    base + (total_usage as i64 * 100)
+                let (section, score) = if q.is_empty() {
+                    if total_usage > 0 {
+                        ("Most Used", 1_000_000 + total_usage as i64)
+                    } else {
+                        ("A–Z", 0)
+                    }
                 } else {
-                    score_with_usage(base, total_usage, query_usage)
+                    ("", score_with_usage(base, total_usage, query_usage))
                 };
                 let (subtitle, badge) = if cmd.id == "start_with_windows" {
                     let state = if self.autostart_enabled {
@@ -514,14 +526,21 @@ impl RaycastApp {
                     title: cmd.title.to_string(),
                     subtitle,
                     badge,
+                    section,
                     score,
                     kind: ResultKind::Builtin { id: cmd.id },
                 });
             }
         }
 
-        results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
-        results.truncate(40);
+        results.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        });
+        if !q.is_empty() {
+            results.truncate(40);
+        }
         results
     }
 
@@ -1005,29 +1024,36 @@ impl eframe::App for RaycastApp {
                 let scroll_now = self.scroll_to_selection;
                 self.scroll_to_selection = false;
                 let total_w = ui.available_width();
-                let list_w = if selected_clipboard_image.is_some() {
-                    (total_w * 0.52).floor()
-                } else {
-                    total_w
-                };
                 ui.allocate_ui(Vec2::new(total_w, list_height), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.allocate_ui(Vec2::new(list_w, list_height), |ui| {
-                            egui::ScrollArea::vertical()
-                                .auto_shrink([false, false])
-                                .max_height(list_height)
-                                .show(ui, |ui| match self.mode {
+                    let mut render_list = |ui: &mut egui::Ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .max_height(list_height)
+                            .show(ui, |ui| match self.mode {
                         Mode::Search => {
                             if search_results.is_empty() {
                                 ui.add_space(24.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
                                         RichText::new("No matching apps")
-                                            .color(Color32::from_rgb(113, 113, 122)),
+                                            .color(palette.text_secondary),
                                     );
                                 });
                             } else {
+                                let mut last_section = "";
                                 for (idx, item) in search_results.iter().enumerate() {
+                                    if !item.section.is_empty() && item.section != last_section {
+                                        if !last_section.is_empty() {
+                                            ui.add_space(6.0);
+                                        }
+                                        ui.label(
+                                            RichText::new(item.section)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(palette.text_secondary),
+                                        );
+                                        last_section = item.section;
+                                    }
                                     let is_selected = idx == self.selected_index;
                                     let is_app = matches!(item.kind, ResultKind::App { .. });
                                     let icon = match &item.kind {
@@ -1293,10 +1319,14 @@ impl eframe::App for RaycastApp {
                             }
                         }
                             });
-                        });
-                        if let Some((w, h, tex)) = selected_clipboard_image {
+                    };
+
+                    if let Some((w, h, tex)) = selected_clipboard_image {
+                        let list_w = (total_w * 0.52).floor();
+                        let preview_w = (total_w - list_w - 10.0).max(120.0);
+                        ui.horizontal_top(|ui| {
+                            ui.allocate_ui(Vec2::new(list_w, list_height), render_list);
                             ui.add_space(10.0);
-                            let preview_w = (total_w - list_w - 10.0).max(120.0);
                             ui.allocate_ui(Vec2::new(preview_w, list_height), |ui| {
                                 egui::Frame::new()
                                     .fill(palette.preview_bg)
@@ -1329,8 +1359,10 @@ impl eframe::App for RaycastApp {
                                         });
                                     });
                             });
-                        }
-                    });
+                        });
+                    } else {
+                        render_list(ui);
+                    }
                 });
 
                 // Footer bar
@@ -1614,7 +1646,7 @@ fn render_result_row(
         .response;
 
     if scroll_into_view {
-        response.scroll_to_me(Some(egui::Align::Center));
+        response.scroll_to_me(None);
     }
 
     let interactive = ui.interact(
