@@ -33,6 +33,7 @@ const APP_SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl + H", "Switch between Search and Clipboard"),
     ("Ctrl + Shift + H", "Hide app in Search / Restore in Hidden Apps"),
     ("Up / Down", "Move selection (also Ctrl+P / Ctrl+N)"),
+    ("Ctrl + 1..9", "Quick-select and run item 1–9"),
     ("Enter", "Open app, copy result, or toggle setting"),
     ("Esc", "Hide launcher (or Back from sub-views)"),
 ];
@@ -676,6 +677,27 @@ impl RaycastApp {
                 }
                 if i.key_pressed(Key::Enter) {
                     action = KeyboardAction::Enter;
+                }
+
+                if i.modifiers.ctrl {
+                    let num_keys = [
+                        Key::Num1,
+                        Key::Num2,
+                        Key::Num3,
+                        Key::Num4,
+                        Key::Num5,
+                        Key::Num6,
+                        Key::Num7,
+                        Key::Num8,
+                        Key::Num9,
+                    ];
+                    for (idx, key) in num_keys.into_iter().enumerate() {
+                        if idx < item_count && i.key_pressed(key) {
+                            self.selected_index = idx;
+                            action = KeyboardAction::Enter;
+                            break;
+                        }
+                    }
                 }
             }
         });
