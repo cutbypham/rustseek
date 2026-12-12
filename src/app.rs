@@ -415,15 +415,16 @@ impl RaycastApp {
             if self.store.is_hidden(&app.path) {
                 continue;
             }
-            let usage = self.store.usage_for(&app.path);
+            let key = AppStore::key_for_path(&app.path);
+            let (total_usage, query_usage) = self.store.usage_for_key(&key, q);
             let base_score = if q.is_empty() {
                 Some(50)
             } else {
                 self.matcher.fuzzy_match(&app.name, q)
             };
             if let Some(base) = base_score {
-                let badge = if usage > 0 {
-                    format!("{} · {}x", app.category, usage)
+                let badge = if total_usage > 0 {
+                    format!("{} · {}x", app.category, total_usage)
                 } else {
                     app.category.clone()
                 };
@@ -431,7 +432,11 @@ impl RaycastApp {
                     title: app.name.clone(),
                     subtitle: app.path.display().to_string(),
                     badge,
-                    score: score_with_usage(base, usage),
+                    score: if q.is_empty() {
+                        base + (total_usage as i64 * 100)
+                    } else {
+                        score_with_usage(base, total_usage, query_usage)
+                    },
                     kind: ResultKind::App {
                         path: app.path.clone(),
                     },
@@ -440,7 +445,9 @@ impl RaycastApp {
         }
 
         for cmd in BUILTIN_COMMANDS {
-            let score = if q.is_empty() {
+            let key = AppStore::key_for_builtin(cmd.id);
+            let (total_usage, query_usage) = self.store.usage_for_key(&key, q);
+            let base_score = if q.is_empty() {
                 Some(40)
             } else {
                 self.matcher.fuzzy_match(cmd.title, q).or_else(|| {
@@ -449,7 +456,12 @@ impl RaycastApp {
                         .map(|s| s / 2)
                 })
             };
-            if let Some(score) = score {
+            if let Some(base) = base_score {
+                let score = if q.is_empty() {
+                    base + (total_usage as i64 * 100)
+                } else {
+                    score_with_usage(base, total_usage, query_usage)
+                };
                 let (subtitle, badge) = if cmd.id == "start_with_windows" {
                     let state = if self.autostart_enabled {
                         "Enabled"
@@ -575,56 +587,61 @@ impl RaycastApp {
                 }
                 Err(e) => self.set_toast(e),
             },
-            ResultKind::Builtin { id } => match id {
-                "clipboard_history" => {
-                    self.mode = Mode::Clipboard;
-                    self.query.clear();
-                    self.selected_index = 0;
-                    self.focus_search = true;
-                }
-                "hidden_apps" => {
-                    self.mode = Mode::HiddenApps;
-                    self.query.clear();
-                    self.selected_index = 0;
-                    self.focus_search = true;
-                }
-                "reload_apps" => {
-                    let _ = self.refresh_tx.send(());
-                    self.apps = discover_apps();
-                    self.set_toast(format!("Indexed {} apps", self.apps.len()));
-                }
-                "start_with_windows" => self.toggle_autostart(),
-                "toggle_theme" => {
-                    let dark = self.store.toggle_dark_mode();
-                    configure_theme_style(ctx, dark);
-                    self.set_toast(if dark { "Dark mode" } else { "Light mode" });
-                }
-                "keyboard_shortcuts" => {
-                    self.mode = Mode::Shortcuts;
-                    self.query.clear();
-                    self.selected_index = 0;
-                    self.focus_search = true;
-                }
-                "check_updates" => {
-                    self.trigger_update_action(ctx);
-                }
-                other => {
-                    if let Some(cmd) = BUILTIN_COMMANDS.iter().find(|c| c.id == other) {
-                        if let Some(uri) = cmd.settings_uri {
-                            if let Err(e) = open_settings_uri(uri) {
-                                self.set_toast(e);
-                            } else {
-                                self.hide_window(ctx);
+            ResultKind::Builtin { id } => {
+                let key = AppStore::key_for_builtin(id);
+                self.store.record_selection(&key, &self.query);
+                match id {
+                    "clipboard_history" => {
+                        self.mode = Mode::Clipboard;
+                        self.query.clear();
+                        self.selected_index = 0;
+                        self.focus_search = true;
+                    }
+                    "hidden_apps" => {
+                        self.mode = Mode::HiddenApps;
+                        self.query.clear();
+                        self.selected_index = 0;
+                        self.focus_search = true;
+                    }
+                    "reload_apps" => {
+                        let _ = self.refresh_tx.send(());
+                        self.apps = discover_apps();
+                        self.set_toast(format!("Indexed {} apps", self.apps.len()));
+                    }
+                    "start_with_windows" => self.toggle_autostart(),
+                    "toggle_theme" => {
+                        let dark = self.store.toggle_dark_mode();
+                        configure_theme_style(ctx, dark);
+                        self.set_toast(if dark { "Dark mode" } else { "Light mode" });
+                    }
+                    "keyboard_shortcuts" => {
+                        self.mode = Mode::Shortcuts;
+                        self.query.clear();
+                        self.selected_index = 0;
+                        self.focus_search = true;
+                    }
+                    "check_updates" => {
+                        self.trigger_update_action(ctx);
+                    }
+                    other => {
+                        if let Some(cmd) = BUILTIN_COMMANDS.iter().find(|c| c.id == other) {
+                            if let Some(uri) = cmd.settings_uri {
+                                if let Err(e) = open_settings_uri(uri) {
+                                    self.set_toast(e);
+                                } else {
+                                    self.hide_window(ctx);
+                                }
                             }
                         }
                     }
                 }
-            },
+            }
             ResultKind::App { path } => {
                 if let Err(e) = launch_path(&path) {
                     self.set_toast(e);
                 } else {
-                    self.store.record_launch(&path);
+                    let key = AppStore::key_for_path(&path);
+                    self.store.record_selection(&key, &self.query);
                     self.hide_window(ctx);
                 }
             }
@@ -984,19 +1001,22 @@ impl eframe::App for RaycastApp {
                 } else {
                     None
                 };
-                let preview_reserve = if selected_clipboard_image.is_some() {
-                    126.0
-                } else {
-                    0.0
-                };
-                let list_height = (ui.available_height() - 30.0 - preview_reserve).max(100.0);
+                let list_height = (ui.available_height() - 30.0).max(100.0);
                 let scroll_now = self.scroll_to_selection;
                 self.scroll_to_selection = false;
-                ui.allocate_ui(Vec2::new(ui.available_width(), list_height), |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .max_height(list_height)
-                        .show(ui, |ui| match self.mode {
+                let total_w = ui.available_width();
+                let list_w = if selected_clipboard_image.is_some() {
+                    (total_w * 0.52).floor()
+                } else {
+                    total_w
+                };
+                ui.allocate_ui(Vec2::new(total_w, list_height), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui(Vec2::new(list_w, list_height), |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .max_height(list_height)
+                                .show(ui, |ui| match self.mode {
                         Mode::Search => {
                             if search_results.is_empty() {
                                 ui.add_space(24.0);
@@ -1272,26 +1292,46 @@ impl eframe::App for RaycastApp {
                                 }
                             }
                         }
-                    });
-                });
-
-                if let Some((w, h, tex)) = selected_clipboard_image {
-                    ui.add_space(4.0);
-                    egui::Frame::new()
-                        .fill(palette.preview_bg)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(egui::Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.centered_and_justified(|ui| {
-                                let max_h = 96.0;
-                                let aspect = (w as f32 / h.max(1) as f32).clamp(0.2, 4.0);
-                                let draw_w = (max_h * aspect).min(ui.available_width() - 16.0);
-                                ui.image((tex.id(), Vec2::new(draw_w, max_h)));
                             });
                         });
-                }
+                        if let Some((w, h, tex)) = selected_clipboard_image {
+                            ui.add_space(10.0);
+                            let preview_w = (total_w - list_w - 10.0).max(120.0);
+                            ui.allocate_ui(Vec2::new(preview_w, list_height), |ui| {
+                                egui::Frame::new()
+                                    .fill(palette.preview_bg)
+                                    .stroke(Stroke::new(1.0, palette.border))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_min_size(Vec2::new(
+                                            preview_w - 22.0,
+                                            list_height - 22.0,
+                                        ));
+                                        ui.vertical_centered(|ui| {
+                                            let max_w = (preview_w - 28.0).max(60.0);
+                                            let max_h = (list_height - 54.0).max(60.0);
+                                            let aspect = w as f32 / h.max(1) as f32;
+                                            let mut draw_w = max_w;
+                                            let mut draw_h = draw_w / aspect;
+                                            if draw_h > max_h {
+                                                draw_h = max_h;
+                                                draw_w = draw_h * aspect;
+                                            }
+                                            ui.add_space(((max_h - draw_h) * 0.5).max(0.0));
+                                            ui.image((tex.id(), Vec2::new(draw_w, draw_h)));
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                RichText::new(format!("{w} × {h}"))
+                                                    .size(11.0)
+                                                    .color(palette.text_secondary),
+                                            );
+                                        });
+                                    });
+                            });
+                        }
+                    });
+                });
 
                 // Footer bar
                 ui.add_space(4.0);

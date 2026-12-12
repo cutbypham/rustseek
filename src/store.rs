@@ -5,6 +5,8 @@ use std::path::PathBuf;
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct AppStore {
     pub usage_counts: HashMap<String, u32>,
+    #[serde(default)]
+    pub query_usage: HashMap<String, u32>,
     pub hidden_apps: HashSet<String>,
     #[serde(default)]
     pub dark_mode: bool,
@@ -44,14 +46,35 @@ impl AppStore {
         path.to_string_lossy().to_ascii_lowercase()
     }
 
-    pub fn usage_for(&self, path: &std::path::Path) -> u32 {
-        let key = Self::key_for_path(path);
-        self.usage_counts.get(&key).copied().unwrap_or(0)
+    pub fn key_for_builtin(id: &str) -> String {
+        format!("builtin:{id}")
     }
 
-    pub fn record_launch(&mut self, path: &std::path::Path) {
-        let key = Self::key_for_path(path);
-        *self.usage_counts.entry(key).or_insert(0) += 1;
+    fn query_item_key(query: &str, item_key: &str) -> String {
+        format!("{}::{item_key}", query.trim().to_ascii_lowercase())
+    }
+
+    pub fn usage_for_key(&self, item_key: &str, query: &str) -> (u32, u32) {
+        let total = self.usage_counts.get(item_key).copied().unwrap_or(0);
+        let q = query.trim();
+        let by_query = if q.is_empty() {
+            0
+        } else {
+            self.query_usage
+                .get(&Self::query_item_key(q, item_key))
+                .copied()
+                .unwrap_or(0)
+        };
+        (total, by_query)
+    }
+
+    pub fn record_selection(&mut self, item_key: &str, query: &str) {
+        *self.usage_counts.entry(item_key.to_string()).or_insert(0) += 1;
+        let q = query.trim();
+        if !q.is_empty() {
+            let qk = Self::query_item_key(q, item_key);
+            *self.query_usage.entry(qk).or_insert(0) += 1;
+        }
         self.save();
     }
 
@@ -79,12 +102,12 @@ impl AppStore {
     }
 }
 
-/// Computes a usage-boosted fuzzy score so frequently used apps rank higher.
-pub fn score_with_usage(fuzzy_score: i64, usage_count: u32) -> i64 {
-    // Cap usage boost at +120 so exact/strong fuzzy matches still stay relevant,
-    // while commonly used apps rise to the top among similar matches.
-    let boost = (usage_count as i64 * 12).min(120);
-    fuzzy_score + boost
+/// Computes a popularity-boosted fuzzy score using both overall launch count
+/// and query-specific selection count.
+pub fn score_with_usage(fuzzy_score: i64, total_usage: u32, query_usage: u32) -> i64 {
+    let total_boost = (total_usage as i64 * 15).min(180);
+    let query_boost = (query_usage as i64 * 45).min(360);
+    fuzzy_score + total_boost + query_boost
 }
 
 #[cfg(test)]
@@ -105,7 +128,8 @@ mod tests {
 
     #[test]
     fn boosts_score_by_usage() {
-        assert!(score_with_usage(50, 5) > score_with_usage(50, 0));
-        assert_eq!(score_with_usage(50, 100), 170);
+        assert!(score_with_usage(50, 5, 0) > score_with_usage(50, 0, 0));
+        assert!(score_with_usage(50, 1, 2) > score_with_usage(50, 3, 0));
+        assert_eq!(score_with_usage(50, 100, 100), 590);
     }
 }
