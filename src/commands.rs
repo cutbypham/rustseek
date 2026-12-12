@@ -106,6 +106,14 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         cpl_file: None,
     },
     BuiltinCommand {
+        id: "settings_mouse",
+        title: "Mouse Settings",
+        subtitle: "Windows Settings · Pointer speed, primary button & scrolling",
+        badge: "Windows",
+        settings_uri: Some("ms-settings:mousetouchpad"),
+        cpl_file: None,
+    },
+    BuiltinCommand {
         id: "settings_network",
         title: "Network & Internet",
         subtitle: "Windows Settings · Wi-Fi, Ethernet & VPN",
