@@ -6,6 +6,8 @@ use std::path::PathBuf;
 pub struct AppStore {
     pub usage_counts: HashMap<String, u32>,
     pub hidden_apps: HashSet<String>,
+    #[serde(default)]
+    pub dark_mode: bool,
 }
 
 impl AppStore {
@@ -68,6 +70,12 @@ impl AppStore {
         let key = Self::key_for_path(path);
         self.hidden_apps.remove(&key);
         self.save();
+    }
+
+    pub fn toggle_dark_mode(&mut self) -> bool {
+        self.dark_mode = !self.dark_mode;
+        self.save();
+        self.dark_mode
     }
 }
 

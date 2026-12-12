@@ -71,6 +71,79 @@ enum RowIcon {
     },
 }
 
+#[derive(Clone, Copy)]
+struct ThemePalette {
+    surface: Color32,
+    surface_container: Color32,
+    preview_bg: Color32,
+    border: Color32,
+    text_primary: Color32,
+    text_secondary: Color32,
+    selected_bg: Color32,
+    selected_border: Color32,
+    accent: Color32,
+    pill_blue_bg: Color32,
+    pill_blue_fg: Color32,
+    pill_green_bg: Color32,
+    pill_green_fg: Color32,
+    pill_red_bg: Color32,
+    pill_red_fg: Color32,
+    pill_yellow_bg: Color32,
+    pill_yellow_fg: Color32,
+    pill_neutral_bg: Color32,
+    pill_neutral_fg: Color32,
+}
+
+impl ThemePalette {
+    fn from_dark(dark: bool) -> Self {
+        if dark {
+            Self {
+                surface: Color32::from_rgb(30, 31, 32),
+                surface_container: Color32::from_rgb(40, 42, 44),
+                preview_bg: Color32::from_rgb(40, 42, 44),
+                border: Color32::from_rgb(60, 64, 67),
+                text_primary: Color32::from_rgb(232, 234, 237),
+                text_secondary: Color32::from_rgb(154, 160, 166),
+                selected_bg: Color32::from_rgb(31, 51, 77),
+                selected_border: Color32::from_rgb(46, 76, 115),
+                accent: Color32::from_rgb(138, 180, 248),
+                pill_blue_bg: Color32::from_rgb(31, 51, 77),
+                pill_blue_fg: Color32::from_rgb(138, 180, 248),
+                pill_green_bg: Color32::from_rgb(27, 56, 38),
+                pill_green_fg: Color32::from_rgb(129, 201, 149),
+                pill_red_bg: Color32::from_rgb(72, 32, 32),
+                pill_red_fg: Color32::from_rgb(242, 139, 130),
+                pill_yellow_bg: Color32::from_rgb(66, 52, 23),
+                pill_yellow_fg: Color32::from_rgb(253, 214, 99),
+                pill_neutral_bg: Color32::from_rgb(48, 50, 54),
+                pill_neutral_fg: Color32::from_rgb(189, 193, 198),
+            }
+        } else {
+            Self {
+                surface: Color32::from_rgb(255, 255, 255),
+                surface_container: Color32::from_rgb(241, 243, 244),
+                preview_bg: Color32::from_rgb(248, 249, 250),
+                border: Color32::from_rgb(218, 220, 224),
+                text_primary: Color32::from_rgb(32, 33, 36),
+                text_secondary: Color32::from_rgb(95, 99, 104),
+                selected_bg: Color32::from_rgb(232, 240, 254),
+                selected_border: Color32::from_rgb(210, 227, 252),
+                accent: Color32::from_rgb(26, 115, 232),
+                pill_blue_bg: Color32::from_rgb(232, 240, 254),
+                pill_blue_fg: Color32::from_rgb(26, 115, 232),
+                pill_green_bg: Color32::from_rgb(230, 244, 234),
+                pill_green_fg: Color32::from_rgb(19, 115, 51),
+                pill_red_bg: Color32::from_rgb(252, 232, 230),
+                pill_red_fg: Color32::from_rgb(197, 34, 31),
+                pill_yellow_bg: Color32::from_rgb(254, 247, 224),
+                pill_yellow_fg: Color32::from_rgb(176, 96, 0),
+                pill_neutral_bg: Color32::from_rgb(241, 243, 244),
+                pill_neutral_fg: Color32::from_rgb(95, 99, 104),
+            }
+        }
+    }
+}
+
 pub struct RaycastApp {
     query: String,
     mode: Mode,
@@ -101,7 +174,8 @@ pub struct RaycastApp {
 
 impl RaycastApp {
     pub fn new(cc: &eframe::CreationContext<'_>, hotkey_label: &'static str) -> Self {
-        configure_light_style(&cc.egui_ctx);
+        let store = AppStore::load();
+        configure_theme_style(&cc.egui_ctx, store.dark_mode);
 
         let hwnd = extract_win32_hwnd(cc);
         configure_win32_window(hwnd);
@@ -165,7 +239,7 @@ impl RaycastApp {
             shared_apps,
             apps_updated,
             refresh_tx,
-            store: AppStore::load(),
+            store,
             icons: IconCache::new(),
             clipboard_textures: HashMap::new(),
             settings_icon_path: windows_settings_icon_path(),
@@ -519,6 +593,11 @@ impl RaycastApp {
                     self.set_toast(format!("Indexed {} apps", self.apps.len()));
                 }
                 "start_with_windows" => self.toggle_autostart(),
+                "toggle_theme" => {
+                    let dark = self.store.toggle_dark_mode();
+                    configure_theme_style(ctx, dark);
+                    self.set_toast(if dark { "Dark mode" } else { "Light mode" });
+                }
                 "keyboard_shortcuts" => {
                     self.mode = Mode::Shortcuts;
                     self.query.clear();
@@ -607,7 +686,9 @@ impl RaycastApp {
 
 impl eframe::App for RaycastApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        Color32::from_rgb(255, 255, 255).to_normalized_gamma_f32()
+        ThemePalette::from_dark(self.store.dark_mode)
+            .surface
+            .to_normalized_gamma_f32()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -766,9 +847,11 @@ impl eframe::App for RaycastApp {
             KeyboardAction::None => {}
         }
 
+        let palette = ThemePalette::from_dark(self.store.dark_mode);
+
         let panel_frame = egui::Frame::new()
-            .fill(Color32::from_rgb(255, 255, 255))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(218, 220, 224)))
+            .fill(palette.surface)
+            .stroke(Stroke::new(1.0, palette.border))
             .corner_radius(CornerRadius::ZERO)
             .inner_margin(egui::Margin::same(14));
 
@@ -777,7 +860,7 @@ impl eframe::App for RaycastApp {
             .show(ui, |ui| {
                 // Top search bar (Material 3 surface container)
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(241, 243, 244))
+                    .fill(palette.surface_container)
                     .corner_radius(CornerRadius::same(24))
                     .inner_margin(egui::Margin::symmetric(14, 8))
                     .show(ui, |ui| {
@@ -785,23 +868,23 @@ impl eframe::App for RaycastApp {
                             let (prompt_label, pill_bg, pill_fg) = match self.mode {
                                 Mode::Search => (
                                     "Search",
-                                    Color32::from_rgb(232, 240, 254),
-                                    Color32::from_rgb(26, 115, 232),
+                                    palette.pill_blue_bg,
+                                    palette.pill_blue_fg,
                                 ),
                                 Mode::Clipboard => (
                                     "Clipboard",
-                                    Color32::from_rgb(230, 244, 234),
-                                    Color32::from_rgb(19, 115, 51),
+                                    palette.pill_green_bg,
+                                    palette.pill_green_fg,
                                 ),
                                 Mode::HiddenApps => (
                                     "Hidden",
-                                    Color32::from_rgb(252, 232, 230),
-                                    Color32::from_rgb(197, 34, 31),
+                                    palette.pill_red_bg,
+                                    palette.pill_red_fg,
                                 ),
                                 Mode::Shortcuts => (
                                     "Shortcuts",
-                                    Color32::from_rgb(254, 247, 224),
-                                    Color32::from_rgb(176, 96, 0),
+                                    palette.pill_yellow_bg,
+                                    palette.pill_yellow_fg,
                                 ),
                             };
                             egui::Frame::new()
@@ -829,7 +912,7 @@ impl eframe::App for RaycastApp {
                                 .hint_text(hint)
                                 .font(egui::FontId::proportional(16.5))
                                 .frame(egui::Frame::NONE)
-                                .text_color(Color32::from_rgb(32, 33, 36))
+                                .text_color(palette.text_primary)
                                 .desired_width(ui.available_width() - 62.0);
 
                             let response = ui.add(edit);
@@ -843,15 +926,15 @@ impl eframe::App for RaycastApp {
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 egui::Frame::new()
-                                    .fill(Color32::from_rgb(255, 255, 255))
-                                    .stroke(Stroke::new(1.0, Color32::from_rgb(218, 220, 224)))
+                                    .fill(palette.surface)
+                                    .stroke(Stroke::new(1.0, palette.border))
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(egui::Margin::symmetric(7, 2))
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new(self.hotkey_label)
                                                 .size(10.5)
-                                                .color(Color32::from_rgb(95, 99, 104)),
+                                                .color(palette.text_secondary),
                                         );
                                     });
                             });
@@ -911,39 +994,44 @@ impl eframe::App for RaycastApp {
                                             .map(RowIcon::Texture)
                                             .unwrap_or(RowIcon::Glyph {
                                                 text: "A",
-                                                bg: Color32::from_rgb(228, 228, 231),
-                                                fg: Color32::from_rgb(63, 63, 70),
+                                                bg: palette.pill_neutral_bg,
+                                                fg: palette.pill_neutral_fg,
                                             }),
                                         ResultKind::Calculator { .. } => RowIcon::Glyph {
                                             text: "=",
-                                            bg: Color32::from_rgb(254, 247, 224),
-                                            fg: Color32::from_rgb(176, 96, 0),
+                                            bg: palette.pill_yellow_bg,
+                                            fg: palette.pill_yellow_fg,
                                         },
                                         ResultKind::Builtin { id } => match *id {
                                             "clipboard_history" => RowIcon::Glyph {
                                                 text: "CB",
-                                                bg: Color32::from_rgb(232, 240, 254),
-                                                fg: Color32::from_rgb(26, 115, 232),
+                                                bg: palette.pill_blue_bg,
+                                                fg: palette.pill_blue_fg,
                                             },
                                             "hidden_apps" => RowIcon::Glyph {
                                                 text: "H",
-                                                bg: Color32::from_rgb(252, 232, 230),
-                                                fg: Color32::from_rgb(197, 34, 31),
+                                                bg: palette.pill_red_bg,
+                                                fg: palette.pill_red_fg,
                                             },
                                             "reload_apps" => RowIcon::Glyph {
                                                 text: "R",
-                                                bg: Color32::from_rgb(230, 244, 234),
-                                                fg: Color32::from_rgb(19, 115, 51),
+                                                bg: palette.pill_green_bg,
+                                                fg: palette.pill_green_fg,
                                             },
                                             "keyboard_shortcuts" => RowIcon::Glyph {
                                                 text: "?",
-                                                bg: Color32::from_rgb(254, 247, 224),
-                                                fg: Color32::from_rgb(176, 96, 0),
+                                                bg: palette.pill_yellow_bg,
+                                                fg: palette.pill_yellow_fg,
+                                            },
+                                            "toggle_theme" => RowIcon::Glyph {
+                                                text: "T",
+                                                bg: palette.pill_neutral_bg,
+                                                fg: palette.pill_neutral_fg,
                                             },
                                             "check_updates" => RowIcon::Glyph {
                                                 text: "U",
-                                                bg: Color32::from_rgb(232, 240, 254),
-                                                fg: Color32::from_rgb(26, 115, 232),
+                                                bg: palette.pill_blue_bg,
+                                                fg: palette.pill_blue_fg,
                                             },
                                             _ => {
                                                 let icon_path = BUILTIN_COMMANDS
@@ -974,6 +1062,7 @@ impl eframe::App for RaycastApp {
                                     };
                                     let (clicked, hide_clicked) = render_result_row(
                                         ui,
+                                        &palette,
                                         icon,
                                         &item.title,
                                         &item.subtitle,
@@ -1048,6 +1137,7 @@ impl eframe::App for RaycastApp {
                                     };
                                     let (clicked, _) = render_result_row(
                                         ui,
+                                        &palette,
                                         icon,
                                         &preview,
                                         &subtitle,
@@ -1087,6 +1177,7 @@ impl eframe::App for RaycastApp {
                                         });
                                     let (clicked, _) = render_result_row(
                                         ui,
+                                        &palette,
                                         icon,
                                         &app.name,
                                         &app.path.display().to_string(),
@@ -1117,10 +1208,11 @@ impl eframe::App for RaycastApp {
                                     let is_selected = idx == self.selected_index;
                                     let _ = render_result_row(
                                         ui,
+                                        &palette,
                                         RowIcon::Glyph {
                                             text: "K",
-                                            bg: Color32::from_rgb(254, 247, 224),
-                                            fg: Color32::from_rgb(176, 96, 0),
+                                            bg: palette.pill_yellow_bg,
+                                            fg: palette.pill_yellow_fg,
                                         },
                                         keys,
                                         desc,
@@ -1139,8 +1231,8 @@ impl eframe::App for RaycastApp {
                 if let Some((w, h, tex)) = selected_clipboard_image {
                     ui.add_space(4.0);
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(248, 249, 250))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(218, 220, 224)))
+                        .fill(palette.preview_bg)
+                        .stroke(Stroke::new(1.0, palette.border))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
@@ -1164,7 +1256,7 @@ impl eframe::App for RaycastApp {
                             RichText::new(msg)
                                 .size(11.5)
                                 .strong()
-                                .color(Color32::from_rgb(19, 115, 51)),
+                                .color(palette.pill_green_fg),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1177,7 +1269,7 @@ impl eframe::App for RaycastApp {
                         ui.label(
                             RichText::new(format!("{visible_count} apps"))
                                 .size(11.5)
-                                .color(Color32::from_rgb(95, 99, 104)),
+                                .color(palette.text_secondary),
                         );
                         if hidden_count > 0 {
                             let label = if self.mode == Mode::HiddenApps {
@@ -1188,8 +1280,8 @@ impl eframe::App for RaycastApp {
                             if footer_pill(
                                 ui,
                                 &label,
-                                Color32::from_rgb(232, 240, 254),
-                                Color32::from_rgb(26, 115, 232),
+                                palette.pill_blue_bg,
+                                palette.pill_blue_fg,
                                 None,
                             ) {
                                 self.mode = if self.mode == Mode::HiddenApps {
@@ -1211,28 +1303,28 @@ impl eframe::App for RaycastApp {
                         let (upd_label, upd_bg, upd_fg) = match &update_status {
                             UpdateStatus::Available(info) => (
                                 format!("Update v{}", info.version),
-                                Color32::from_rgb(230, 244, 234),
-                                Color32::from_rgb(19, 115, 51),
+                                palette.pill_green_bg,
+                                palette.pill_green_fg,
                             ),
                             UpdateStatus::Downloading(ver) => (
                                 format!("Updating v{ver}..."),
-                                Color32::from_rgb(232, 240, 254),
-                                Color32::from_rgb(26, 115, 232),
+                                palette.pill_blue_bg,
+                                palette.pill_blue_fg,
                             ),
                             UpdateStatus::Checking => (
                                 "Checking...".to_string(),
-                                Color32::from_rgb(241, 243, 244),
-                                Color32::from_rgb(95, 99, 104),
+                                palette.pill_neutral_bg,
+                                palette.pill_neutral_fg,
                             ),
                             UpdateStatus::Error(_) => (
                                 "Update (Retry)".to_string(),
-                                Color32::from_rgb(252, 232, 230),
-                                Color32::from_rgb(197, 34, 31),
+                                palette.pill_red_bg,
+                                palette.pill_red_fg,
                             ),
                             UpdateStatus::Idle | UpdateStatus::UpToDate => (
                                 "Update".to_string(),
-                                Color32::from_rgb(241, 243, 244),
-                                Color32::from_rgb(95, 99, 104),
+                                palette.pill_neutral_bg,
+                                palette.pill_neutral_fg,
                             ),
                         };
                         if footer_pill(ui, &upd_label, upd_bg, upd_fg, Some("Check for updates")) {
@@ -1242,14 +1334,14 @@ impl eframe::App for RaycastApp {
                         let (auto_label, auto_bg, auto_fg) = if self.autostart_enabled {
                             (
                                 "Autostart: On",
-                                Color32::from_rgb(230, 244, 234),
-                                Color32::from_rgb(19, 115, 51),
+                                palette.pill_green_bg,
+                                palette.pill_green_fg,
                             )
                         } else {
                             (
                                 "Autostart: Off",
-                                Color32::from_rgb(241, 243, 244),
-                                Color32::from_rgb(95, 99, 104),
+                                palette.pill_neutral_bg,
+                                palette.pill_neutral_fg,
                             )
                         };
                         if footer_pill(
@@ -1262,17 +1354,29 @@ impl eframe::App for RaycastApp {
                             self.toggle_autostart();
                         }
 
+                        let theme_label = if self.store.dark_mode {
+                            "Dark"
+                        } else {
+                            "Light"
+                        };
+                        if footer_pill(
+                            ui,
+                            theme_label,
+                            palette.pill_neutral_bg,
+                            palette.pill_neutral_fg,
+                            Some("Toggle Dark / Light mode"),
+                        ) {
+                            let dark = self.store.toggle_dark_mode();
+                            configure_theme_style(&ctx, dark);
+                        }
+
                         let (sc_label, sc_bg, sc_fg) = if self.mode == Mode::Shortcuts {
-                            (
-                                "Back",
-                                Color32::from_rgb(232, 240, 254),
-                                Color32::from_rgb(26, 115, 232),
-                            )
+                            ("Back", palette.pill_blue_bg, palette.pill_blue_fg)
                         } else {
                             (
                                 "Shortcuts",
-                                Color32::from_rgb(241, 243, 244),
-                                Color32::from_rgb(95, 99, 104),
+                                palette.pill_neutral_bg,
+                                palette.pill_neutral_fg,
                             )
                         };
                         if footer_pill(
@@ -1317,6 +1421,7 @@ fn footer_pill(
 
 fn render_result_row(
     ui: &mut egui::Ui,
+    palette: &ThemePalette,
     icon: RowIcon,
     title: &str,
     subtitle: &str,
@@ -1327,10 +1432,7 @@ fn render_result_row(
     action_label: &str,
 ) -> (bool, bool) {
     let (bg, border) = if selected {
-        (
-            Color32::from_rgb(232, 240, 254),
-            Stroke::new(1.0, Color32::from_rgb(210, 227, 252)),
-        )
+        (palette.selected_bg, Stroke::new(1.0, palette.selected_border))
     } else {
         (Color32::TRANSPARENT, Stroke::NONE)
     };
@@ -1350,11 +1452,8 @@ fn render_result_row(
                 if selected {
                     let (bar, _) =
                         ui.allocate_exact_size(Vec2::new(3.0, 28.0), egui::Sense::hover());
-                    ui.painter().rect_filled(
-                        bar,
-                        CornerRadius::same(2),
-                        Color32::from_rgb(26, 115, 232),
-                    );
+                    ui.painter()
+                        .rect_filled(bar, CornerRadius::same(2), palette.accent);
                     ui.add_space(4.0);
                 }
 
@@ -1383,12 +1482,12 @@ fn render_result_row(
                         RichText::new(title)
                             .size(14.0)
                             .strong()
-                            .color(Color32::from_rgb(32, 33, 36)),
+                            .color(palette.text_primary),
                     );
                     ui.label(
                         RichText::new(subtitle)
                             .size(11.5)
-                            .color(Color32::from_rgb(95, 99, 104)),
+                            .color(palette.text_secondary),
                     );
                 });
 
@@ -1397,9 +1496,9 @@ fn render_result_row(
                         let btn = egui::Button::new(
                             RichText::new(action_label)
                                 .size(11.0)
-                                .color(Color32::from_rgb(197, 34, 31)),
+                                .color(palette.pill_red_fg),
                         )
-                        .fill(Color32::from_rgb(252, 232, 230))
+                        .fill(palette.pill_red_bg)
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(12));
                         if ui.add(btn).clicked() {
@@ -1423,18 +1522,29 @@ fn render_result_row(
     (interactive.clicked(), action_clicked)
 }
 
-fn configure_light_style(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Light);
-    let mut visuals = egui::Visuals::light();
-    visuals.window_fill = Color32::from_rgb(255, 255, 255);
-    visuals.panel_fill = Color32::from_rgb(255, 255, 255);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(32, 33, 36));
-    visuals.selection.bg_fill = Color32::from_rgb(26, 115, 232);
-    ctx.set_visuals_of(egui::Theme::Light, visuals);
+fn configure_theme_style(ctx: &egui::Context, dark: bool) {
+    let palette = ThemePalette::from_dark(dark);
+    let theme = if dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    ctx.set_theme(theme);
 
-    let mut style = (*ctx.style_of(egui::Theme::Light)).clone();
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.window_fill = palette.surface;
+    visuals.panel_fill = palette.surface;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text_primary);
+    visuals.selection.bg_fill = palette.accent;
+    ctx.set_visuals_of(theme, visuals);
+
+    let mut style = (*ctx.style_of(theme)).clone();
     style.spacing.item_spacing = Vec2::new(6.0, 4.0);
-    ctx.set_style_of(egui::Theme::Light, style);
+    ctx.set_style_of(theme, style);
 }
 
 fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {

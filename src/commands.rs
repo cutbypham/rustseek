@@ -42,6 +42,14 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         cpl_file: None,
     },
     BuiltinCommand {
+        id: "toggle_theme",
+        title: "Toggle Dark / Light Mode",
+        subtitle: "Switch appearance between Light and Dark theme",
+        badge: "Theme",
+        settings_uri: None,
+        cpl_file: None,
+    },
+    BuiltinCommand {
         id: "keyboard_shortcuts",
         title: "Keyboard Shortcuts",
         subtitle: "View all keyboard shortcuts for Rustseek",

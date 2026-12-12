@@ -13,11 +13,21 @@ mod updater;
 
 use app::RaycastApp;
 use eframe::egui;
+use std::sync::Arc;
+
+fn load_app_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: include_bytes!("../assets/logo_48.rgba").to_vec(),
+        width: 48,
+        height: 48,
+    }
+}
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Rustseek")
+            .with_icon(Arc::new(load_app_icon()))
             .with_inner_size([720.0, 460.0])
             .with_min_inner_size([540.0, 320.0])
             .with_decorations(false)
