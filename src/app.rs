@@ -870,6 +870,7 @@ impl eframe::App for RaycastApp {
         }
 
         let palette = ThemePalette::from_dark(self.store.dark_mode);
+        let ctrl_held = ctx.input(|i| i.modifiers.ctrl);
 
         let panel_frame = egui::Frame::new()
             .fill(palette.surface)
@@ -1082,6 +1083,11 @@ impl eframe::App for RaycastApp {
                                             }
                                         },
                                     };
+                                    let quick_num = if ctrl_held && idx < 9 {
+                                        Some(idx + 1)
+                                    } else {
+                                        None
+                                    };
                                     let (clicked, hide_clicked) = render_result_row(
                                         ui,
                                         &palette,
@@ -1091,6 +1097,7 @@ impl eframe::App for RaycastApp {
                                         &item.badge,
                                         is_selected,
                                         is_selected && scroll_now,
+                                        quick_num,
                                         is_app && is_selected,
                                         "Hide",
                                     );
@@ -1157,6 +1164,11 @@ impl eframe::App for RaycastApp {
                                             )
                                         }
                                     };
+                                    let quick_num = if ctrl_held && idx < 9 {
+                                        Some(idx + 1)
+                                    } else {
+                                        None
+                                    };
                                     let (clicked, _) = render_result_row(
                                         ui,
                                         &palette,
@@ -1166,6 +1178,7 @@ impl eframe::App for RaycastApp {
                                         "Copy",
                                         is_selected,
                                         is_selected && scroll_now,
+                                        quick_num,
                                         false,
                                         "",
                                     );
@@ -1197,6 +1210,11 @@ impl eframe::App for RaycastApp {
                                             bg: Color32::from_rgb(243, 232, 255),
                                             fg: Color32::from_rgb(126, 34, 206),
                                         });
+                                    let quick_num = if ctrl_held && idx < 9 {
+                                        Some(idx + 1)
+                                    } else {
+                                        None
+                                    };
                                     let (clicked, _) = render_result_row(
                                         ui,
                                         &palette,
@@ -1206,6 +1224,7 @@ impl eframe::App for RaycastApp {
                                         "Restore",
                                         is_selected,
                                         is_selected && scroll_now,
+                                        quick_num,
                                         false,
                                         "",
                                     );
@@ -1228,6 +1247,11 @@ impl eframe::App for RaycastApp {
                             } else {
                                 for (idx, (keys, desc)) in shortcut_results.iter().enumerate() {
                                     let is_selected = idx == self.selected_index;
+                                    let quick_num = if ctrl_held && idx < 9 {
+                                        Some(idx + 1)
+                                    } else {
+                                        None
+                                    };
                                     let _ = render_result_row(
                                         ui,
                                         &palette,
@@ -1241,6 +1265,7 @@ impl eframe::App for RaycastApp {
                                         "",
                                         is_selected,
                                         is_selected && scroll_now,
+                                        quick_num,
                                         false,
                                         "",
                                     );
@@ -1450,6 +1475,7 @@ fn render_result_row(
     _badge: &str,
     selected: bool,
     scroll_into_view: bool,
+    quick_num: Option<usize>,
     show_action_button: bool,
     action_label: &str,
 ) -> (bool, bool) {
@@ -1514,6 +1540,21 @@ fn render_result_row(
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(num) = quick_num {
+                        egui::Frame::new()
+                            .fill(palette.pill_blue_bg)
+                            .stroke(Stroke::new(1.0, palette.selected_border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("Ctrl+{num}"))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(palette.pill_blue_fg),
+                                );
+                            });
+                    }
                     if show_action_button {
                         let btn = egui::Button::new(
                             RichText::new(action_label)
