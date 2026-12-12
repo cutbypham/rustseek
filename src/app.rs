@@ -1325,7 +1325,11 @@ impl eframe::App for RaycastApp {
                         let list_w = (total_w * 0.52).floor();
                         let preview_w = (total_w - list_w - 10.0).max(120.0);
                         ui.horizontal_top(|ui| {
-                            ui.allocate_ui(Vec2::new(list_w, list_height), render_list);
+                            ui.allocate_ui(Vec2::new(list_w, list_height), |ui| {
+                                ui.vertical(|ui| {
+                                    render_list(ui);
+                                });
+                            });
                             ui.add_space(10.0);
                             ui.allocate_ui(Vec2::new(preview_w, list_height), |ui| {
                                 egui::Frame::new()
@@ -1598,16 +1602,22 @@ fn render_result_row(
                 ui.add_space(8.0);
 
                 ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(title)
-                            .size(14.0)
-                            .strong()
-                            .color(palette.text_primary),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .size(14.0)
+                                .strong()
+                                .color(palette.text_primary),
+                        )
+                        .truncate(),
                     );
-                    ui.label(
-                        RichText::new(subtitle)
-                            .size(11.5)
-                            .color(palette.text_secondary),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(subtitle)
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                        )
+                        .truncate(),
                     );
                 });
 
