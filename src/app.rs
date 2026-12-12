@@ -16,7 +16,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +76,9 @@ pub struct RaycastApp {
     mode: Mode,
     selected_index: usize,
     apps: Vec<AppEntry>,
+    shared_apps: Arc<Mutex<Vec<AppEntry>>>,
+    apps_updated: Arc<AtomicBool>,
+    refresh_tx: mpsc::Sender<()>,
     store: AppStore,
     icons: IconCache,
     clipboard_textures: HashMap<u64, TextureHandle>,
@@ -105,14 +108,44 @@ impl RaycastApp {
         center_win32_window(hwnd);
         force_foreground_win32(hwnd);
         cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        let initial_apps = discover_apps();
+        let shared_apps = Arc::new(Mutex::new(initial_apps.clone()));
+        let apps_updated = Arc::new(AtomicBool::new(false));
+        let (refresh_tx, refresh_rx) = mpsc::channel::<()>();
+
+        {
+            let shared_clone = Arc::clone(&shared_apps);
+            let updated_clone = Arc::clone(&apps_updated);
+            let ctx_refresh = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let mut last_scan = Instant::now();
+                loop {
+                    let signaled = refresh_rx.recv_timeout(Duration::from_secs(30)).is_ok();
+                    if signaled && last_scan.elapsed() < Duration::from_secs(3) {
+                        continue;
+                    }
+                    while refresh_rx.try_recv().is_ok() {}
+                    let fresh = discover_apps();
+                    if let Ok(mut guard) = shared_clone.lock() {
+                        *guard = fresh;
+                        updated_clone.store(true, Ordering::SeqCst);
+                        ctx_refresh.request_repaint();
+                    }
+                    last_scan = Instant::now();
+                }
+            });
+        }
+
         let focus_requested = Arc::new(AtomicBool::new(true));
         let open_clipboard_requested = Arc::new(AtomicBool::new(false));
 
         let ctx_clone = cc.egui_ctx.clone();
         let focus_clone = Arc::clone(&focus_requested);
         let clip_clone = Arc::clone(&open_clipboard_requested);
+        let refresh_on_open = refresh_tx.clone();
         start_hotkey_listener(move |ev| match ev {
             HotkeyEvent::ToggleLauncher => {
+                let _ = refresh_on_open.send(());
                 toggle_win32_window(hwnd, &ctx_clone, &focus_clone);
             }
             HotkeyEvent::OpenClipboard => {
@@ -128,7 +161,10 @@ impl RaycastApp {
             query: String::new(),
             mode: Mode::Search,
             selected_index: 0,
-            apps: discover_apps(),
+            apps: initial_apps,
+            shared_apps,
+            apps_updated,
+            refresh_tx,
             store: AppStore::load(),
             icons: IconCache::new(),
             clipboard_textures: HashMap::new(),
@@ -478,6 +514,7 @@ impl RaycastApp {
                     self.focus_search = true;
                 }
                 "reload_apps" => {
+                    let _ = self.refresh_tx.send(());
                     self.apps = discover_apps();
                     self.set_toast(format!("Indexed {} apps", self.apps.len()));
                 }
@@ -575,6 +612,12 @@ impl eframe::App for RaycastApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+
+        if self.apps_updated.swap(false, Ordering::SeqCst) {
+            if let Ok(guard) = self.shared_apps.lock() {
+                self.apps = guard.clone();
+            }
+        }
 
         if self.open_clipboard_requested.swap(false, Ordering::SeqCst) {
             self.mode = Mode::Clipboard;
