@@ -1,0 +1,16 @@
+[package]
+name = "rustseek"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+arboard = "3.7.0"
+eframe = "0.38.0"
+fuzzy-matcher = "0.3.7"
+raw-window-handle = "0.6.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+walkdir = "3.1.0"
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Storage_StructuredStorage", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

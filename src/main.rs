@@ -1,0 +1,34 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod autostart;
+mod calculator;
+mod clipboard;
+mod commands;
+mod hotkey;
+mod icons;
+mod indexer;
+mod store;
+
+use app::RaycastApp;
+use eframe::egui;
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Rustseek")
+            .with_inner_size([720.0, 460.0])
+            .with_min_inner_size([540.0, 320.0])
+            .with_decorations(false)
+            .with_transparent(false)
+            .with_always_on_top()
+            .with_resizable(false),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Rustseek",
+        options,
+        Box::new(|cc| Ok(Box::new(RaycastApp::new(cc, "Win")))),
+    )
+}

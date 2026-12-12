@@ -1,0 +1,1292 @@
+use crate::autostart;
+use crate::calculator::evaluate_if_math;
+use crate::clipboard::{ClipboardEntry, ClipboardHistory};
+use crate::commands::{open_settings_uri, BUILTIN_COMMANDS};
+use crate::hotkey::{paste_ctrl_v, start_hotkey_listener, HotkeyEvent};
+use crate::icons::{windows_settings_icon_path, IconCache};
+use crate::indexer::{discover_apps, launch_path, AppEntry};
+use crate::store::{score_with_usage, AppStore};
+use eframe::egui::{self, Color32, CornerRadius, Key, RichText, Stroke, TextureHandle, Vec2};
+use fuzzy_matcher::skim::SkimMatcherV2;
+use fuzzy_matcher::FuzzyMatcher;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Mode {
+    Search,
+    Clipboard,
+    HiddenApps,
+    Shortcuts,
+}
+
+const APP_SHORTCUTS: &[(&str, &str)] = &[
+    ("Win", "Toggle launcher open / hidden"),
+    ("Alt + P", "Open Clipboard History from anywhere"),
+    ("Ctrl + H", "Switch between Search and Clipboard"),
+    ("Ctrl + Shift + H", "Hide app in Search / Restore in Hidden Apps"),
+    ("Up / Down", "Move selection (also Ctrl+P / Ctrl+N)"),
+    ("Enter", "Open app, copy result, or toggle setting"),
+    ("Esc", "Hide launcher (or Back from sub-views)"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyboardAction {
+    None,
+    Enter,
+    Escape,
+    HideSelected,
+    ToggleClipboard,
+}
+
+#[derive(Debug, Clone)]
+enum ResultKind {
+    Calculator { result: String },
+    Builtin { id: &'static str },
+    App { path: PathBuf },
+}
+
+#[derive(Debug, Clone)]
+struct SearchResult {
+    title: String,
+    subtitle: String,
+    badge: String,
+    score: i64,
+    kind: ResultKind,
+}
+
+enum RowIcon {
+    Texture(TextureHandle),
+    Glyph {
+        text: &'static str,
+        bg: Color32,
+        fg: Color32,
+    },
+}
+
+pub struct RaycastApp {
+    query: String,
+    mode: Mode,
+    selected_index: usize,
+    apps: Vec<AppEntry>,
+    store: AppStore,
+    icons: IconCache,
+    clipboard_textures: HashMap<u64, TextureHandle>,
+    settings_icon_path: Option<PathBuf>,
+    matcher: SkimMatcherV2,
+    clipboard: ClipboardHistory,
+    last_clipboard_poll: Instant,
+    hwnd: Option<isize>,
+    hotkey_label: &'static str,
+    focus_requested: Arc<AtomicBool>,
+    open_clipboard_requested: Arc<AtomicBool>,
+    focus_search: bool,
+    scroll_to_selection: bool,
+    last_shown: Instant,
+    autostart_enabled: bool,
+    status_toast: Option<(String, Instant)>,
+}
+
+impl RaycastApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, hotkey_label: &'static str) -> Self {
+        configure_light_style(&cc.egui_ctx);
+
+        let hwnd = extract_win32_hwnd(cc);
+        configure_win32_window(hwnd);
+        center_win32_window(hwnd);
+        force_foreground_win32(hwnd);
+        cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        let focus_requested = Arc::new(AtomicBool::new(true));
+        let open_clipboard_requested = Arc::new(AtomicBool::new(false));
+
+        let ctx_clone = cc.egui_ctx.clone();
+        let focus_clone = Arc::clone(&focus_requested);
+        let clip_clone = Arc::clone(&open_clipboard_requested);
+        start_hotkey_listener(move |ev| match ev {
+            HotkeyEvent::ToggleLauncher => {
+                toggle_win32_window(hwnd, &ctx_clone, &focus_clone);
+            }
+            HotkeyEvent::OpenClipboard => {
+                clip_clone.store(true, Ordering::SeqCst);
+                show_win32_window(hwnd, &ctx_clone, &focus_clone);
+            }
+        });
+
+        Self {
+            query: String::new(),
+            mode: Mode::Search,
+            selected_index: 0,
+            apps: discover_apps(),
+            store: AppStore::load(),
+            icons: IconCache::new(),
+            clipboard_textures: HashMap::new(),
+            settings_icon_path: windows_settings_icon_path(),
+            matcher: SkimMatcherV2::default(),
+            clipboard: ClipboardHistory::new(),
+            last_clipboard_poll: Instant::now(),
+            hwnd,
+            hotkey_label,
+            focus_requested,
+            open_clipboard_requested,
+            focus_search: true,
+            scroll_to_selection: false,
+            last_shown: Instant::now(),
+            autostart_enabled: autostart::is_enabled(),
+            status_toast: None,
+        }
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        self.query.clear();
+        self.mode = Mode::Search;
+        self.selected_index = 0;
+        #[cfg(target_os = "windows")]
+        if let Some(h) = self.hwnd {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
+                    h as windows_sys::Win32::Foundation::HWND,
+                    windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                );
+            }
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    fn build_search_results(&self) -> Vec<SearchResult> {
+        let q = self.query.trim();
+        let mut results = Vec::new();
+
+        if let Some(calc_result) = evaluate_if_math(q) {
+            results.push(SearchResult {
+                title: format!("= {calc_result}"),
+                subtitle: format!("Copy result of \"{q}\" to clipboard"),
+                badge: "Calculator".into(),
+                score: i64::MAX,
+                kind: ResultKind::Calculator {
+                    result: calc_result,
+                },
+            });
+        }
+
+        for app in &self.apps {
+            if self.store.is_hidden(&app.path) {
+                continue;
+            }
+            let usage = self.store.usage_for(&app.path);
+            let base_score = if q.is_empty() {
+                Some(50)
+            } else {
+                self.matcher.fuzzy_match(&app.name, q)
+            };
+            if let Some(base) = base_score {
+                let badge = if usage > 0 {
+                    format!("{} · {}x", app.category, usage)
+                } else {
+                    app.category.clone()
+                };
+                results.push(SearchResult {
+                    title: app.name.clone(),
+                    subtitle: app.path.display().to_string(),
+                    badge,
+                    score: score_with_usage(base, usage),
+                    kind: ResultKind::App {
+                        path: app.path.clone(),
+                    },
+                });
+            }
+        }
+
+        for cmd in BUILTIN_COMMANDS {
+            let score = if q.is_empty() {
+                Some(40)
+            } else {
+                self.matcher.fuzzy_match(cmd.title, q).or_else(|| {
+                    self.matcher
+                        .fuzzy_match(cmd.subtitle, q)
+                        .map(|s| s / 2)
+                })
+            };
+            if let Some(score) = score {
+                let subtitle = if cmd.id == "start_with_windows" {
+                    let state = if self.autostart_enabled {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    };
+                    format!("{} · Currently {state}", cmd.subtitle)
+                } else {
+                    cmd.subtitle.to_string()
+                };
+                results.push(SearchResult {
+                    title: cmd.title.to_string(),
+                    subtitle,
+                    badge: cmd.badge.to_string(),
+                    score,
+                    kind: ResultKind::Builtin { id: cmd.id },
+                });
+            }
+        }
+
+        results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+        results.truncate(40);
+        results
+    }
+
+    fn build_clipboard_results(&self) -> Vec<ClipboardEntry> {
+        let q = self.query.trim();
+        self.clipboard
+            .items
+            .iter()
+            .filter(|item| match item {
+                ClipboardEntry::Text(t) => {
+                    q.is_empty() || self.matcher.fuzzy_match(t, q).is_some()
+                }
+                ClipboardEntry::Image { width, height, .. } => {
+                    if q.is_empty() {
+                        true
+                    } else {
+                        let label = format!("Image {width}x{height}");
+                        self.matcher.fuzzy_match(&label, q).is_some()
+                    }
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn clipboard_image_texture(
+        &mut self,
+        ctx: &egui::Context,
+        width: usize,
+        height: usize,
+        bytes: &[u8],
+        fingerprint: u64,
+    ) -> TextureHandle {
+        self.clipboard_textures
+            .entry(fingerprint)
+            .or_insert_with(|| {
+                let img = egui::ColorImage::from_rgba_unmultiplied([width, height], bytes);
+                ctx.load_texture(
+                    format!("cb_img:{fingerprint}"),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                )
+            })
+            .clone()
+    }
+
+    fn build_hidden_results(&self) -> Vec<AppEntry> {
+        let q = self.query.trim();
+        self.apps
+            .iter()
+            .filter(|app| self.store.is_hidden(&app.path))
+            .filter(|app| q.is_empty() || self.matcher.fuzzy_match(&app.name, q).is_some())
+            .cloned()
+            .collect()
+    }
+
+    fn execute_search_result(&mut self, result: SearchResult, ctx: &egui::Context) {
+        match result.kind {
+            ResultKind::Calculator { result: val } => match self.clipboard.set_text(&val) {
+                Ok(()) => {
+                    self.set_toast(format!("Copied {val}"));
+                    self.hide_window(ctx);
+                }
+                Err(e) => self.set_toast(e),
+            },
+            ResultKind::Builtin { id } => match id {
+                "clipboard_history" => {
+                    self.mode = Mode::Clipboard;
+                    self.query.clear();
+                    self.selected_index = 0;
+                    self.focus_search = true;
+                }
+                "hidden_apps" => {
+                    self.mode = Mode::HiddenApps;
+                    self.query.clear();
+                    self.selected_index = 0;
+                    self.focus_search = true;
+                }
+                "reload_apps" => {
+                    self.apps = discover_apps();
+                    self.set_toast(format!("Indexed {} apps", self.apps.len()));
+                }
+                "start_with_windows" => match autostart::toggle() {
+                    Ok(enabled) => {
+                        self.autostart_enabled = enabled;
+                        self.set_toast(if enabled {
+                            "Start with Windows enabled"
+                        } else {
+                            "Start with Windows disabled"
+                        });
+                    }
+                    Err(e) => self.set_toast(e),
+                },
+                "keyboard_shortcuts" => {
+                    self.mode = Mode::Shortcuts;
+                    self.query.clear();
+                    self.selected_index = 0;
+                    self.focus_search = true;
+                }
+                other => {
+                    if let Some(cmd) = BUILTIN_COMMANDS.iter().find(|c| c.id == other) {
+                        if let Some(uri) = cmd.settings_uri {
+                            if let Err(e) = open_settings_uri(uri) {
+                                self.set_toast(e);
+                            } else {
+                                self.hide_window(ctx);
+                            }
+                        }
+                    }
+                }
+            },
+            ResultKind::App { path } => {
+                if let Err(e) = launch_path(&path) {
+                    self.set_toast(e);
+                } else {
+                    self.store.record_launch(&path);
+                    self.hide_window(ctx);
+                }
+            }
+        }
+    }
+
+    fn hide_app_entry(&mut self, path: &std::path::Path, name: &str) {
+        self.store.hide_app(path);
+        self.set_toast(format!("Hid \"{name}\" from search"));
+    }
+
+    /// Reads keyboard input without calling any `ctx.send_viewport_cmd` inside `ctx.input`,
+    /// avoiding re-entrant context lock deadlocks on Escape.
+    fn read_keyboard_action(&mut self, ctx: &egui::Context, item_count: usize) -> KeyboardAction {
+        let mut action = KeyboardAction::None;
+
+        ctx.input(|i| {
+            if i.key_pressed(Key::Escape) {
+                action = KeyboardAction::Escape;
+                return;
+            }
+
+            if i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::H) {
+                action = KeyboardAction::HideSelected;
+                return;
+            }
+
+            if i.modifiers.ctrl && i.key_pressed(Key::H) {
+                action = KeyboardAction::ToggleClipboard;
+                return;
+            }
+
+            if item_count > 0 {
+                let down = i.key_pressed(Key::ArrowDown)
+                    || (i.modifiers.ctrl && i.key_pressed(Key::N));
+                let up = i.key_pressed(Key::ArrowUp)
+                    || (i.modifiers.ctrl && i.key_pressed(Key::P));
+
+                if down {
+                    self.selected_index = (self.selected_index + 1) % item_count;
+                    self.scroll_to_selection = true;
+                }
+                if up {
+                    self.selected_index = if self.selected_index == 0 {
+                        item_count - 1
+                    } else {
+                        self.selected_index - 1
+                    };
+                    self.scroll_to_selection = true;
+                }
+                if i.key_pressed(Key::Enter) {
+                    action = KeyboardAction::Enter;
+                }
+            }
+        });
+
+        action
+    }
+}
+
+impl eframe::App for RaycastApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        Color32::from_rgb(255, 255, 255).to_normalized_gamma_f32()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        if self.open_clipboard_requested.swap(false, Ordering::SeqCst) {
+            self.mode = Mode::Clipboard;
+            self.query.clear();
+            self.selected_index = 0;
+            self.focus_search = true;
+            self.last_shown = Instant::now();
+        } else if self.focus_requested.swap(false, Ordering::SeqCst) {
+            self.focus_search = true;
+            self.selected_index = 0;
+            self.last_shown = Instant::now();
+        }
+
+        // Auto-hide when clicking outside or focusing another window (after a short grace period
+        // so opening the window has time to acquire foreground focus).
+        if self.last_shown.elapsed() > Duration::from_millis(250) && !is_win32_foreground(self.hwnd)
+        {
+            self.hide_window(&ctx);
+            return;
+        }
+
+        // Poll clipboard periodically
+        if self.last_clipboard_poll.elapsed() >= Duration::from_millis(600) {
+            self.clipboard.poll();
+            self.last_clipboard_poll = Instant::now();
+        }
+        ctx.request_repaint_after(Duration::from_millis(600));
+
+        // Clear expired toast
+        if let Some((_, at)) = &self.status_toast {
+            if at.elapsed() > Duration::from_secs(2) {
+                self.status_toast = None;
+            }
+        }
+
+        let search_results = if self.mode == Mode::Search {
+            self.build_search_results()
+        } else {
+            Vec::new()
+        };
+        let clipboard_results = if self.mode == Mode::Clipboard {
+            self.build_clipboard_results()
+        } else {
+            Vec::new()
+        };
+        let hidden_results = if self.mode == Mode::HiddenApps {
+            self.build_hidden_results()
+        } else {
+            Vec::new()
+        };
+        let shortcut_results: Vec<(&str, &str)> = if self.mode == Mode::Shortcuts {
+            let q = self.query.trim();
+            APP_SHORTCUTS
+                .iter()
+                .copied()
+                .filter(|(keys, desc)| {
+                    q.is_empty()
+                        || self.matcher.fuzzy_match(keys, q).is_some()
+                        || self.matcher.fuzzy_match(desc, q).is_some()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let item_count = match self.mode {
+            Mode::Search => search_results.len(),
+            Mode::Clipboard => clipboard_results.len(),
+            Mode::HiddenApps => hidden_results.len(),
+            Mode::Shortcuts => shortcut_results.len(),
+        };
+        if item_count > 0 && self.selected_index >= item_count {
+            self.selected_index = item_count - 1;
+        }
+
+        match self.read_keyboard_action(&ctx, item_count) {
+            KeyboardAction::Escape => {
+                if matches!(self.mode, Mode::HiddenApps | Mode::Shortcuts) {
+                    self.mode = Mode::Search;
+                    self.query.clear();
+                    self.selected_index = 0;
+                    self.focus_search = true;
+                } else {
+                    self.hide_window(&ctx);
+                }
+            }
+            KeyboardAction::ToggleClipboard => {
+                self.mode = match self.mode {
+                    Mode::Clipboard => Mode::Search,
+                    _ => Mode::Clipboard,
+                };
+                self.query.clear();
+                self.selected_index = 0;
+                self.focus_search = true;
+            }
+            KeyboardAction::HideSelected => match self.mode {
+                Mode::Search => {
+                    if let Some(SearchResult {
+                        title,
+                        kind: ResultKind::App { path },
+                        ..
+                    }) = search_results.get(self.selected_index)
+                    {
+                        self.hide_app_entry(path, title);
+                    }
+                }
+                Mode::HiddenApps => {
+                    if let Some(app) = hidden_results.get(self.selected_index) {
+                        self.store.unhide_app(&app.path);
+                        self.set_toast(format!("Restored \"{}\"", app.name));
+                    }
+                }
+                Mode::Shortcuts | Mode::Clipboard => {}
+            },
+            KeyboardAction::Enter => match self.mode {
+                Mode::Search => {
+                    if let Some(selected) = search_results.get(self.selected_index).cloned() {
+                        self.execute_search_result(selected, &ctx);
+                    }
+                }
+                Mode::Clipboard => {
+                    if let Some(entry) = clipboard_results.get(self.selected_index) {
+                        match self.clipboard.set_entry(entry) {
+                            Ok(()) => {
+                                self.hide_window(&ctx);
+                                paste_ctrl_v();
+                            }
+                            Err(e) => self.set_toast(e),
+                        }
+                    }
+                }
+                Mode::HiddenApps => {
+                    if let Some(app) = hidden_results.get(self.selected_index) {
+                        self.store.unhide_app(&app.path);
+                        self.set_toast(format!("Restored \"{}\"", app.name));
+                    }
+                }
+                Mode::Shortcuts => {}
+            },
+            KeyboardAction::None => {}
+        }
+
+        let panel_frame = egui::Frame::new()
+            .fill(Color32::from_rgb(255, 255, 255))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(218, 220, 224)))
+            .corner_radius(CornerRadius::ZERO)
+            .inner_margin(egui::Margin::same(14));
+
+        egui::CentralPanel::default()
+            .frame(panel_frame)
+            .show(ui, |ui| {
+                // Top search bar (Material 3 surface container)
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(241, 243, 244))
+                    .corner_radius(CornerRadius::same(24))
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (prompt_label, pill_bg, pill_fg) = match self.mode {
+                                Mode::Search => (
+                                    "Search",
+                                    Color32::from_rgb(232, 240, 254),
+                                    Color32::from_rgb(26, 115, 232),
+                                ),
+                                Mode::Clipboard => (
+                                    "Clipboard",
+                                    Color32::from_rgb(230, 244, 234),
+                                    Color32::from_rgb(19, 115, 51),
+                                ),
+                                Mode::HiddenApps => (
+                                    "Hidden",
+                                    Color32::from_rgb(252, 232, 230),
+                                    Color32::from_rgb(197, 34, 31),
+                                ),
+                                Mode::Shortcuts => (
+                                    "Shortcuts",
+                                    Color32::from_rgb(254, 247, 224),
+                                    Color32::from_rgb(176, 96, 0),
+                                ),
+                            };
+                            egui::Frame::new()
+                                .fill(pill_bg)
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(egui::Margin::symmetric(9, 3))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(prompt_label)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(pill_fg),
+                                    );
+                                });
+                            ui.add_space(6.0);
+
+                            let hint = match self.mode {
+                                Mode::Search => "Search apps, Windows Settings, or math (24 * 12)...",
+                                Mode::Clipboard => "Filter clipboard text & images...",
+                                Mode::HiddenApps => "Filter hidden apps (Enter to restore)...",
+                                Mode::Shortcuts => "Filter keyboard shortcuts...",
+                            };
+
+                            let edit = egui::TextEdit::singleline(&mut self.query)
+                                .hint_text(hint)
+                                .font(egui::FontId::proportional(16.5))
+                                .frame(egui::Frame::NONE)
+                                .text_color(Color32::from_rgb(32, 33, 36))
+                                .desired_width(ui.available_width() - 62.0);
+
+                            let response = ui.add(edit);
+                            if response.changed() {
+                                self.selected_index = 0;
+                            }
+                            if self.focus_search {
+                                response.request_focus();
+                                self.focus_search = false;
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(255, 255, 255))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(218, 220, 224)))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(7, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(self.hotkey_label)
+                                                .size(10.5)
+                                                .color(Color32::from_rgb(95, 99, 104)),
+                                        );
+                                    });
+                            });
+                        });
+                    });
+
+                ui.add_space(10.0);
+
+                // Results list (fixed height so footer never jumps or flickers)
+                let selected_clipboard_image = if self.mode == Mode::Clipboard {
+                    match clipboard_results.get(self.selected_index) {
+                        Some(ClipboardEntry::Image {
+                            width,
+                            height,
+                            bytes,
+                            fingerprint,
+                        }) => Some((
+                            *width,
+                            *height,
+                            self.clipboard_image_texture(&ctx, *width, *height, bytes, *fingerprint),
+                        )),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let preview_reserve = if selected_clipboard_image.is_some() {
+                    126.0
+                } else {
+                    0.0
+                };
+                let list_height = (ui.available_height() - 30.0 - preview_reserve).max(100.0);
+                let scroll_now = self.scroll_to_selection;
+                self.scroll_to_selection = false;
+                ui.allocate_ui(Vec2::new(ui.available_width(), list_height), |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .max_height(list_height)
+                        .show(ui, |ui| match self.mode {
+                        Mode::Search => {
+                            if search_results.is_empty() {
+                                ui.add_space(24.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("No matching apps")
+                                            .color(Color32::from_rgb(113, 113, 122)),
+                                    );
+                                });
+                            } else {
+                                for (idx, item) in search_results.iter().enumerate() {
+                                    let is_selected = idx == self.selected_index;
+                                    let is_app = matches!(item.kind, ResultKind::App { .. });
+                                    let icon = match &item.kind {
+                                        ResultKind::App { path } => self
+                                            .icons
+                                            .get_or_load(&ctx, path)
+                                            .map(RowIcon::Texture)
+                                            .unwrap_or(RowIcon::Glyph {
+                                                text: "A",
+                                                bg: Color32::from_rgb(228, 228, 231),
+                                                fg: Color32::from_rgb(63, 63, 70),
+                                            }),
+                                        ResultKind::Calculator { .. } => RowIcon::Glyph {
+                                            text: "=",
+                                            bg: Color32::from_rgb(254, 247, 224),
+                                            fg: Color32::from_rgb(176, 96, 0),
+                                        },
+                                        ResultKind::Builtin { id } => match *id {
+                                            "clipboard_history" => RowIcon::Glyph {
+                                                text: "CB",
+                                                bg: Color32::from_rgb(232, 240, 254),
+                                                fg: Color32::from_rgb(26, 115, 232),
+                                            },
+                                            "hidden_apps" => RowIcon::Glyph {
+                                                text: "H",
+                                                bg: Color32::from_rgb(252, 232, 230),
+                                                fg: Color32::from_rgb(197, 34, 31),
+                                            },
+                                            "reload_apps" => RowIcon::Glyph {
+                                                text: "R",
+                                                bg: Color32::from_rgb(230, 244, 234),
+                                                fg: Color32::from_rgb(19, 115, 51),
+                                            },
+                                            "keyboard_shortcuts" => RowIcon::Glyph {
+                                                text: "?",
+                                                bg: Color32::from_rgb(254, 247, 224),
+                                                fg: Color32::from_rgb(176, 96, 0),
+                                            },
+                                            _ => {
+                                                let icon_path = BUILTIN_COMMANDS
+                                                    .iter()
+                                                    .find(|c| c.id == *id)
+                                                    .and_then(|c| c.cpl_file)
+                                                    .and_then(|file| {
+                                                        std::env::var("WINDIR").ok().map(|w| {
+                                                            PathBuf::from(w)
+                                                                .join("System32")
+                                                                .join(file)
+                                                        })
+                                                    })
+                                                    .filter(|p| p.exists())
+                                                    .or_else(|| self.settings_icon_path.clone());
+
+                                                icon_path
+                                                    .as_deref()
+                                                    .and_then(|p| self.icons.get_or_load(&ctx, p))
+                                                    .map(RowIcon::Texture)
+                                                    .unwrap_or(RowIcon::Glyph {
+                                                        text: "S",
+                                                        bg: Color32::from_rgb(232, 240, 254),
+                                                        fg: Color32::from_rgb(26, 115, 232),
+                                                    })
+                                            }
+                                        },
+                                    };
+                                    let (clicked, hide_clicked) = render_result_row(
+                                        ui,
+                                        icon,
+                                        &item.title,
+                                        &item.subtitle,
+                                        &item.badge,
+                                        is_selected,
+                                        is_selected && scroll_now,
+                                        is_app && is_selected,
+                                        "Hide",
+                                    );
+                                    if hide_clicked {
+                                        if let ResultKind::App { path } = &item.kind {
+                                            self.hide_app_entry(path, &item.title);
+                                        }
+                                    } else if clicked {
+                                        self.execute_search_result(item.clone(), &ctx);
+                                    }
+                                }
+                            }
+                        }
+                        Mode::Clipboard => {
+                            if clipboard_results.is_empty() {
+                                ui.add_space(24.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("Clipboard history is empty")
+                                            .color(Color32::from_rgb(113, 113, 122)),
+                                    );
+                                });
+                            } else {
+                                for (idx, entry) in clipboard_results.iter().enumerate() {
+                                    let is_selected = idx == self.selected_index;
+                                    let (icon, preview, subtitle) = match entry {
+                                        ClipboardEntry::Text(text) => {
+                                            let preview = text
+                                                .lines()
+                                                .map(str::trim)
+                                                .find(|l| !l.is_empty())
+                                                .unwrap_or("")
+                                                .chars()
+                                                .take(72)
+                                                .collect::<String>();
+                                            let subtitle = format!("{} chars", text.chars().count());
+                                            (
+                                                RowIcon::Glyph {
+                                                    text: "CB",
+                                                    bg: Color32::from_rgb(219, 234, 254),
+                                                    fg: Color32::from_rgb(37, 99, 235),
+                                                },
+                                                preview,
+                                                subtitle,
+                                            )
+                                        }
+                                        ClipboardEntry::Image {
+                                            width,
+                                            height,
+                                            bytes,
+                                            fingerprint,
+                                        } => {
+                                            let tex = self.clipboard_image_texture(
+                                                &ctx,
+                                                *width,
+                                                *height,
+                                                bytes,
+                                                *fingerprint,
+                                            );
+                                            (
+                                                RowIcon::Texture(tex),
+                                                format!("Image ({width} x {height})"),
+                                                "Copied image".to_string(),
+                                            )
+                                        }
+                                    };
+                                    let (clicked, _) = render_result_row(
+                                        ui,
+                                        icon,
+                                        &preview,
+                                        &subtitle,
+                                        "Copy",
+                                        is_selected,
+                                        is_selected && scroll_now,
+                                        false,
+                                        "",
+                                    );
+                                    if clicked && self.clipboard.set_entry(entry).is_ok() {
+                                        self.hide_window(&ctx);
+                                        paste_ctrl_v();
+                                    }
+                                }
+                            }
+                        }
+                        Mode::HiddenApps => {
+                            if hidden_results.is_empty() {
+                                ui.add_space(24.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("No hidden apps")
+                                            .color(Color32::from_rgb(113, 113, 122)),
+                                    );
+                                });
+                            } else {
+                                for (idx, app) in hidden_results.iter().enumerate() {
+                                    let is_selected = idx == self.selected_index;
+                                    let icon = self
+                                        .icons
+                                        .get_or_load(&ctx, &app.path)
+                                        .map(RowIcon::Texture)
+                                        .unwrap_or(RowIcon::Glyph {
+                                            text: "H",
+                                            bg: Color32::from_rgb(243, 232, 255),
+                                            fg: Color32::from_rgb(126, 34, 206),
+                                        });
+                                    let (clicked, _) = render_result_row(
+                                        ui,
+                                        icon,
+                                        &app.name,
+                                        &app.path.display().to_string(),
+                                        "Restore",
+                                        is_selected,
+                                        is_selected && scroll_now,
+                                        false,
+                                        "",
+                                    );
+                                    if clicked {
+                                        self.store.unhide_app(&app.path);
+                                        self.set_toast(format!("Restored \"{}\"", app.name));
+                                    }
+                                }
+                            }
+                        }
+                        Mode::Shortcuts => {
+                            if shortcut_results.is_empty() {
+                                ui.add_space(24.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("No matching shortcuts")
+                                            .color(Color32::from_rgb(95, 99, 104)),
+                                    );
+                                });
+                            } else {
+                                for (idx, (keys, desc)) in shortcut_results.iter().enumerate() {
+                                    let is_selected = idx == self.selected_index;
+                                    let _ = render_result_row(
+                                        ui,
+                                        RowIcon::Glyph {
+                                            text: "K",
+                                            bg: Color32::from_rgb(254, 247, 224),
+                                            fg: Color32::from_rgb(176, 96, 0),
+                                        },
+                                        keys,
+                                        desc,
+                                        "",
+                                        is_selected,
+                                        is_selected && scroll_now,
+                                        false,
+                                        "",
+                                    );
+                                }
+                            }
+                        }
+                    });
+                });
+
+                if let Some((w, h, tex)) = selected_clipboard_image {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(248, 249, 250))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(218, 220, 224)))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.centered_and_justified(|ui| {
+                                let max_h = 96.0;
+                                let aspect = (w as f32 / h.max(1) as f32).clamp(0.2, 4.0);
+                                let draw_w = (max_h * aspect).min(ui.available_width() - 16.0);
+                                ui.image((tex.id(), Vec2::new(draw_w, max_h)));
+                            });
+                        });
+                }
+
+                // Footer bar
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    if let Some((msg, _)) = &self.status_toast {
+                        ui.label(
+                            RichText::new(msg)
+                                .size(11.5)
+                                .strong()
+                                .color(Color32::from_rgb(19, 115, 51)),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let hidden_count = self
+                            .apps
+                            .iter()
+                            .filter(|a| self.store.is_hidden(&a.path))
+                            .count();
+                        let visible_count = self.apps.len().saturating_sub(hidden_count);
+                        ui.label(
+                            RichText::new(format!("{visible_count} apps"))
+                                .size(11.5)
+                                .color(Color32::from_rgb(95, 99, 104)),
+                        );
+                        if hidden_count > 0 {
+                            let label = if self.mode == Mode::HiddenApps {
+                                "Back".to_string()
+                            } else {
+                                format!("Hidden ({hidden_count})")
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(label)
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(26, 115, 232)),
+                            )
+                            .fill(Color32::from_rgb(232, 240, 254))
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(12));
+                            if ui.add(btn).clicked() {
+                                self.mode = if self.mode == Mode::HiddenApps {
+                                    Mode::Search
+                                } else {
+                                    Mode::HiddenApps
+                                };
+                                self.query.clear();
+                                self.selected_index = 0;
+                                self.focus_search = true;
+                            }
+                        }
+                    });
+                });
+            });
+    }
+}
+
+fn render_result_row(
+    ui: &mut egui::Ui,
+    icon: RowIcon,
+    title: &str,
+    subtitle: &str,
+    _badge: &str,
+    selected: bool,
+    scroll_into_view: bool,
+    show_action_button: bool,
+    action_label: &str,
+) -> (bool, bool) {
+    let (bg, border) = if selected {
+        (
+            Color32::from_rgb(232, 240, 254),
+            Stroke::new(1.0, Color32::from_rgb(210, 227, 252)),
+        )
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE)
+    };
+
+    let mut action_clicked = false;
+
+    let frame = egui::Frame::new()
+        .fill(bg)
+        .stroke(border)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(10, 7));
+
+    let response = frame
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if selected {
+                    let (bar, _) =
+                        ui.allocate_exact_size(Vec2::new(3.0, 28.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        bar,
+                        CornerRadius::same(2),
+                        Color32::from_rgb(26, 115, 232),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                match icon {
+                    RowIcon::Texture(tex) => {
+                        ui.image((tex.id(), Vec2::splat(28.0)));
+                    }
+                    RowIcon::Glyph { text, bg, fg } => {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(8), bg);
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            text,
+                            egui::FontId::proportional(11.5),
+                            fg,
+                        );
+                    }
+                }
+                ui.add_space(8.0);
+
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .size(14.0)
+                            .strong()
+                            .color(Color32::from_rgb(32, 33, 36)),
+                    );
+                    ui.label(
+                        RichText::new(subtitle)
+                            .size(11.5)
+                            .color(Color32::from_rgb(95, 99, 104)),
+                    );
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if show_action_button {
+                        let btn = egui::Button::new(
+                            RichText::new(action_label)
+                                .size(11.0)
+                                .color(Color32::from_rgb(197, 34, 31)),
+                        )
+                        .fill(Color32::from_rgb(252, 232, 230))
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(12));
+                        if ui.add(btn).clicked() {
+                            action_clicked = true;
+                        }
+                    }
+                });
+            });
+        })
+        .response;
+
+    if scroll_into_view {
+        response.scroll_to_me(Some(egui::Align::Center));
+    }
+
+    let interactive = ui.interact(
+        response.rect,
+        ui.make_persistent_id(format!("{title}:{subtitle}")),
+        egui::Sense::click(),
+    );
+    (interactive.clicked(), action_clicked)
+}
+
+fn configure_light_style(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Light);
+    let mut visuals = egui::Visuals::light();
+    visuals.window_fill = Color32::from_rgb(255, 255, 255);
+    visuals.panel_fill = Color32::from_rgb(255, 255, 255);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(32, 33, 36));
+    visuals.selection.bg_fill = Color32::from_rgb(26, 115, 232);
+    ctx.set_visuals_of(egui::Theme::Light, visuals);
+
+    let mut style = (*ctx.style_of(egui::Theme::Light)).clone();
+    style.spacing.item_spacing = Vec2::new(6.0, 4.0);
+    ctx.set_style_of(egui::Theme::Light, style);
+}
+
+fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(handle) = cc.window_handle() {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                return Some(win32.hwnd.get());
+            }
+        }
+    }
+    let _ = cc;
+    None
+}
+
+fn configure_win32_window(hwnd: Option<isize>) {
+    #[cfg(target_os = "windows")]
+    if let Some(h) = hwnd {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        };
+        let disable: i32 = 1;
+        let corner_pref: i32 = DWMWCP_ROUND;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                h as HWND,
+                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                &disable as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                h as HWND,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                &corner_pref as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+        return;
+    }
+    let _ = hwnd;
+}
+
+fn center_win32_window(hwnd: Option<isize>) {
+    #[cfg(target_os = "windows")]
+    if let Some(h) = hwnd {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, GetWindowRect, SetWindowPos, SM_CXSCREEN, SM_CYSCREEN,
+            SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        };
+        let hwnd = h as HWND;
+        unsafe {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rect) != 0 {
+                let win_w = rect.right - rect.left;
+                let win_h = rect.bottom - rect.top;
+                let screen_w = GetSystemMetrics(SM_CXSCREEN);
+                let screen_h = GetSystemMetrics(SM_CYSCREEN);
+                let x = (screen_w - win_w) / 2;
+                let y = (screen_h - win_h) / 2;
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
+            }
+        }
+        return;
+    }
+    let _ = hwnd;
+}
+
+fn is_win32_foreground(hwnd: Option<isize>) -> bool {
+    #[cfg(target_os = "windows")]
+    if let Some(h) = hwnd {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, IsWindowVisible,
+        };
+        let hwnd = h as HWND;
+        unsafe {
+            return IsWindowVisible(hwnd) != 0 && GetForegroundWindow() == hwnd;
+        }
+    }
+    let _ = hwnd;
+    true
+}
+
+fn force_foreground_win32(hwnd: Option<isize>) {
+    #[cfg(target_os = "windows")]
+    if let Some(h) = hwnd {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+        };
+        let hwnd = h as HWND;
+        unsafe {
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.is_null() {
+                GetWindowThreadProcessId(fg, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
+            if attached {
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+        }
+        return;
+    }
+    let _ = hwnd;
+}
+
+fn show_win32_window(hwnd: Option<isize>, ctx: &egui::Context, focus_requested: &AtomicBool) {
+    #[cfg(target_os = "windows")]
+    if let Some(h) = hwnd {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_SHOW};
+        let hwnd = h as HWND;
+        unsafe {
+            center_win32_window(Some(h));
+            ShowWindowAsync(hwnd, SW_SHOW);
+        }
+        force_foreground_win32(Some(h));
+        focus_requested.store(true, Ordering::SeqCst);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+        return;
+    }
+    let _ = (hwnd, ctx, focus_requested);
+}
+
+fn toggle_win32_window(hwnd: Option<isize>, ctx: &egui::Context, focus_requested: &AtomicBool) {
+    #[cfg(target_os = "windows")]
+    if let Some(h) = hwnd {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindowVisible, ShowWindowAsync, SW_HIDE,
+        };
+        let hwnd = h as HWND;
+        unsafe {
+            if IsWindowVisible(hwnd) != 0 {
+                ShowWindowAsync(hwnd, SW_HIDE);
+            } else {
+                show_win32_window(Some(h), ctx, focus_requested);
+            }
+        }
+        return;
+    }
+    let _ = (hwnd, ctx, focus_requested);
+}
