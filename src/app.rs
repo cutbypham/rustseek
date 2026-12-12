@@ -195,6 +195,33 @@ impl RaycastApp {
         });
     }
 
+    fn trigger_update_action(&mut self, ctx: &egui::Context) {
+        let status = self
+            .update_status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or(UpdateStatus::Idle);
+        match status {
+            UpdateStatus::Available(info) => {
+                if info.installer_url.is_some() {
+                    self.set_toast(format!("Downloading Rustseek v{}...", info.version));
+                    self.start_update_install(ctx, info);
+                } else if let Err(e) = open_settings_uri(&info.html_url) {
+                    self.set_toast(e);
+                } else {
+                    self.hide_window(ctx);
+                }
+            }
+            UpdateStatus::Checking | UpdateStatus::Downloading(_) => {
+                self.set_toast("Update check already in progress...");
+            }
+            UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error(_) => {
+                self.set_toast("Checking GitHub Releases...");
+                self.start_update_check(ctx, true);
+            }
+        }
+    }
+
     fn start_update_install(&self, ctx: &egui::Context, info: ReleaseInfo) {
         if let Ok(mut st) = self.update_status.lock() {
             *st = UpdateStatus::Downloading(info.version.clone());
@@ -458,30 +485,7 @@ impl RaycastApp {
                     self.focus_search = true;
                 }
                 "check_updates" => {
-                    let status = self
-                        .update_status
-                        .lock()
-                        .map(|s| s.clone())
-                        .unwrap_or(UpdateStatus::Idle);
-                    match status {
-                        UpdateStatus::Available(info) => {
-                            if info.installer_url.is_some() {
-                                self.set_toast(format!("Downloading Rustseek v{}...", info.version));
-                                self.start_update_install(ctx, info);
-                            } else if let Err(e) = open_settings_uri(&info.html_url) {
-                                self.set_toast(e);
-                            } else {
-                                self.hide_window(ctx);
-                            }
-                        }
-                        UpdateStatus::Checking | UpdateStatus::Downloading(_) => {
-                            self.set_toast("Update check already in progress...");
-                        }
-                        UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error(_) => {
-                            self.set_toast("Checking GitHub Releases...");
-                            self.start_update_check(ctx, true);
-                        }
-                    }
+                    self.trigger_update_action(ctx);
                 }
                 other => {
                     if let Some(cmd) = BUILTIN_COMMANDS.iter().find(|c| c.id == other) {
@@ -1150,6 +1154,48 @@ impl eframe::App for RaycastApp {
                                 self.selected_index = 0;
                                 self.focus_search = true;
                             }
+                        }
+
+                        let update_status = self
+                            .update_status
+                            .lock()
+                            .map(|s| s.clone())
+                            .unwrap_or(UpdateStatus::Idle);
+                        let (upd_label, upd_bg, upd_fg) = match &update_status {
+                            UpdateStatus::Available(info) => (
+                                format!("Update v{}", info.version),
+                                Color32::from_rgb(230, 244, 234),
+                                Color32::from_rgb(19, 115, 51),
+                            ),
+                            UpdateStatus::Downloading(ver) => (
+                                format!("Updating v{ver}..."),
+                                Color32::from_rgb(232, 240, 254),
+                                Color32::from_rgb(26, 115, 232),
+                            ),
+                            UpdateStatus::Checking => (
+                                "Checking...".to_string(),
+                                Color32::from_rgb(241, 243, 244),
+                                Color32::from_rgb(95, 99, 104),
+                            ),
+                            UpdateStatus::Error(_) => (
+                                "Update (Retry)".to_string(),
+                                Color32::from_rgb(252, 232, 230),
+                                Color32::from_rgb(197, 34, 31),
+                            ),
+                            UpdateStatus::Idle | UpdateStatus::UpToDate => (
+                                "Update".to_string(),
+                                Color32::from_rgb(241, 243, 244),
+                                Color32::from_rgb(95, 99, 104),
+                            ),
+                        };
+                        let upd_btn = egui::Button::new(
+                            RichText::new(upd_label).size(11.0).color(upd_fg),
+                        )
+                        .fill(upd_bg)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(12));
+                        if ui.add(upd_btn).clicked() {
+                            self.trigger_update_action(&ctx);
                         }
                     });
                 });
