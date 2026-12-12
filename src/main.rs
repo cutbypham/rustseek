@@ -9,6 +9,7 @@ mod hotkey;
 mod icons;
 mod indexer;
 mod store;
+mod updater;
 
 use app::RaycastApp;
 use eframe::egui;

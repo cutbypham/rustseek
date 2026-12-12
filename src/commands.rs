@@ -50,6 +50,14 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         cpl_file: None,
     },
     BuiltinCommand {
+        id: "check_updates",
+        title: "Check for Updates",
+        subtitle: "Check GitHub Releases for a newer version of Rustseek",
+        badge: "Update",
+        settings_uri: None,
+        cpl_file: None,
+    },
+    BuiltinCommand {
         id: "settings_apps",
         title: "Add or Remove Programs",
         subtitle: "Windows Settings · Installed Apps & Uninstall",

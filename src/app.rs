@@ -6,6 +6,9 @@ use crate::hotkey::{paste_ctrl_v, start_hotkey_listener, HotkeyEvent};
 use crate::icons::{windows_settings_icon_path, IconCache};
 use crate::indexer::{discover_apps, launch_path, AppEntry};
 use crate::store::{score_with_usage, AppStore};
+use crate::updater::{
+    check_latest_release, download_and_launch_installer, ReleaseInfo, UpdateStatus, CURRENT_VERSION,
+};
 use eframe::egui::{self, Color32, CornerRadius, Key, RichText, Stroke, TextureHandle, Vec2};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
@@ -13,7 +16,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +92,8 @@ pub struct RaycastApp {
     last_shown: Instant,
     autostart_enabled: bool,
     status_toast: Option<(String, Instant)>,
+    update_status: Arc<Mutex<UpdateStatus>>,
+    pending_toast: Arc<Mutex<Option<String>>>,
 }
 
 impl RaycastApp {
@@ -116,7 +121,10 @@ impl RaycastApp {
             }
         });
 
-        Self {
+        let update_status = Arc::new(Mutex::new(UpdateStatus::Idle));
+        let pending_toast = Arc::new(Mutex::new(None));
+
+        let app = Self {
             query: String::new(),
             mode: Mode::Search,
             selected_index: 0,
@@ -137,7 +145,81 @@ impl RaycastApp {
             last_shown: Instant::now(),
             autostart_enabled: autostart::is_enabled(),
             status_toast: None,
+            update_status,
+            pending_toast,
+        };
+
+        app.start_update_check(&cc.egui_ctx, false);
+        app
+    }
+
+    fn start_update_check(&self, ctx: &egui::Context, notify_up_to_date: bool) {
+        if let Ok(mut st) = self.update_status.lock() {
+            if matches!(*st, UpdateStatus::Checking | UpdateStatus::Downloading(_)) {
+                return;
+            }
+            *st = UpdateStatus::Checking;
         }
+
+        let status_arc = Arc::clone(&self.update_status);
+        let toast_arc = Arc::clone(&self.pending_toast);
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            let result = check_latest_release();
+            let (next_status, toast) = match result {
+                Ok(Some(info)) => {
+                    let msg = format!("Update available: v{}", info.version);
+                    (UpdateStatus::Available(info), Some(msg))
+                }
+                Ok(None) => (
+                    UpdateStatus::UpToDate,
+                    notify_up_to_date
+                        .then(|| format!("Rustseek v{CURRENT_VERSION} is up to date")),
+                ),
+                Err(err) => (
+                    UpdateStatus::Error(err.clone()),
+                    notify_up_to_date.then_some(err),
+                ),
+            };
+
+            if let Ok(mut st) = status_arc.lock() {
+                *st = next_status;
+            }
+            if let Some(msg) = toast {
+                if let Ok(mut t) = toast_arc.lock() {
+                    *t = Some(msg);
+                }
+            }
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_update_install(&self, ctx: &egui::Context, info: ReleaseInfo) {
+        if let Ok(mut st) = self.update_status.lock() {
+            *st = UpdateStatus::Downloading(info.version.clone());
+        }
+
+        let status_arc = Arc::clone(&self.update_status);
+        let toast_arc = Arc::clone(&self.pending_toast);
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            match download_and_launch_installer(&info) {
+                Ok(()) => {
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    if let Ok(mut st) = status_arc.lock() {
+                        *st = UpdateStatus::Error(err.clone());
+                    }
+                    if let Ok(mut t) = toast_arc.lock() {
+                        *t = Some(err);
+                    }
+                    ctx_clone.request_repaint();
+                }
+            }
+        });
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -216,20 +298,58 @@ impl RaycastApp {
                 })
             };
             if let Some(score) = score {
-                let subtitle = if cmd.id == "start_with_windows" {
+                let (subtitle, badge) = if cmd.id == "start_with_windows" {
                     let state = if self.autostart_enabled {
                         "Enabled"
                     } else {
                         "Disabled"
                     };
-                    format!("{} · Currently {state}", cmd.subtitle)
+                    (
+                        format!("{} · Currently {state}", cmd.subtitle),
+                        cmd.badge.to_string(),
+                    )
+                } else if cmd.id == "check_updates" {
+                    let status = self
+                        .update_status
+                        .lock()
+                        .map(|s| s.clone())
+                        .unwrap_or(UpdateStatus::Idle);
+                    match status {
+                        UpdateStatus::Idle => (
+                            format!("v{CURRENT_VERSION} · Check GitHub Releases for updates"),
+                            "Update".to_string(),
+                        ),
+                        UpdateStatus::Checking => (
+                            format!("v{CURRENT_VERSION} · Checking GitHub Releases..."),
+                            "Checking".to_string(),
+                        ),
+                        UpdateStatus::UpToDate => (
+                            format!("v{CURRENT_VERSION} · You're on the latest version"),
+                            "Up to date".to_string(),
+                        ),
+                        UpdateStatus::Available(info) => (
+                            format!(
+                                "Update available: v{} · Press Enter to download & install",
+                                info.version
+                            ),
+                            format!("v{}", info.version),
+                        ),
+                        UpdateStatus::Downloading(ver) => (
+                            format!("Downloading Rustseek v{ver} installer..."),
+                            "Updating".to_string(),
+                        ),
+                        UpdateStatus::Error(err) => (
+                            format!("v{CURRENT_VERSION} · {err} (Enter to retry)"),
+                            "Retry".to_string(),
+                        ),
+                    }
                 } else {
-                    cmd.subtitle.to_string()
+                    (cmd.subtitle.to_string(), cmd.badge.to_string())
                 };
                 results.push(SearchResult {
                     title: cmd.title.to_string(),
                     subtitle,
-                    badge: cmd.badge.to_string(),
+                    badge,
                     score,
                     kind: ResultKind::Builtin { id: cmd.id },
                 });
@@ -336,6 +456,32 @@ impl RaycastApp {
                     self.query.clear();
                     self.selected_index = 0;
                     self.focus_search = true;
+                }
+                "check_updates" => {
+                    let status = self
+                        .update_status
+                        .lock()
+                        .map(|s| s.clone())
+                        .unwrap_or(UpdateStatus::Idle);
+                    match status {
+                        UpdateStatus::Available(info) => {
+                            if info.installer_url.is_some() {
+                                self.set_toast(format!("Downloading Rustseek v{}...", info.version));
+                                self.start_update_install(ctx, info);
+                            } else if let Err(e) = open_settings_uri(&info.html_url) {
+                                self.set_toast(e);
+                            } else {
+                                self.hide_window(ctx);
+                            }
+                        }
+                        UpdateStatus::Checking | UpdateStatus::Downloading(_) => {
+                            self.set_toast("Update check already in progress...");
+                        }
+                        UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error(_) => {
+                            self.set_toast("Checking GitHub Releases...");
+                            self.start_update_check(ctx, true);
+                        }
+                    }
                 }
                 other => {
                     if let Some(cmd) = BUILTIN_COMMANDS.iter().find(|c| c.id == other) {
@@ -449,7 +595,11 @@ impl eframe::App for RaycastApp {
         }
         ctx.request_repaint_after(Duration::from_millis(600));
 
-        // Clear expired toast
+        // Clear expired toast and surface any background toast
+        let pending_msg = self.pending_toast.lock().ok().and_then(|mut g| g.take());
+        if let Some(msg) = pending_msg {
+            self.set_toast(msg);
+        }
         if let Some((_, at)) = &self.status_toast {
             if at.elapsed() > Duration::from_secs(2) {
                 self.status_toast = None;
@@ -736,6 +886,11 @@ impl eframe::App for RaycastApp {
                                                 text: "?",
                                                 bg: Color32::from_rgb(254, 247, 224),
                                                 fg: Color32::from_rgb(176, 96, 0),
+                                            },
+                                            "check_updates" => RowIcon::Glyph {
+                                                text: "U",
+                                                bg: Color32::from_rgb(232, 240, 254),
+                                                fg: Color32::from_rgb(26, 115, 232),
                                             },
                                             _ => {
                                                 let icon_path = BUILTIN_COMMANDS

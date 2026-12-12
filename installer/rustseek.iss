@@ -43,4 +43,4 @@ Name: "{group}\Uninstall Rustseek"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Rustseek"; Filename: "{app}\rustseek.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\rustseek.exe"; Description: "{cm:LaunchProgram,Rustseek}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\rustseek.exe"; Description: "{cm:LaunchProgram,Rustseek}"; Flags: nowait postinstall
