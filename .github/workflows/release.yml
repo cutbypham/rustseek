@@ -1,0 +1,93 @@
+name: Release Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-installer:
+    name: Build Windows Installer (x86_64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          } else {
+            $cargo = Get-Content Cargo.toml -Raw
+            if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $ver = $Matches[1]
+            } else {
+              $ver = '0.1.0'
+            }
+          }
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Locate or install Inno Setup
+        id: inno
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found at $iscc"
+          }
+          echo "iscc=$iscc" >> $env:GITHUB_OUTPUT
+
+      - name: Build Windows installer (.exe)
+        shell: pwsh
+        run: |
+          & "${{ steps.inno.outputs.iscc }}" "/DAppVersion=${{ steps.version.outputs.version }}" "/DBinaryPath=..\target\x86_64-pc-windows-msvc\release\rustseek.exe" "installer\rustseek.iss"
+
+      - name: Package portable archive (.zip)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $ver = "${{ steps.version.outputs.version }}"
+          Copy-Item "target\x86_64-pc-windows-msvc\release\rustseek.exe" "dist\rustseek.exe"
+          Compress-Archive -Path "dist\rustseek.exe", "LICENSE" -DestinationPath "dist\rustseek-portable-v$ver-x86_64.zip" -Force
+          Remove-Item "dist\rustseek.exe"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustseek-windows-x86_64
+          path: |
+            dist/rustseek-setup-v*-x86_64.exe
+            dist/rustseek-portable-v*-x86_64.zip
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/rustseek-setup-v*-x86_64.exe
+            dist/rustseek-portable-v*-x86_64.zip
