@@ -29,3 +29,10 @@ cargo build --release
 - **Never call `ctx.send_viewport_cmd(...)` inside `ctx.input(|i| ...)`**: `ctx.input` holds an internal `egui::Context` lock and will deadlock on `Escape`. Read a `KeyboardAction` enum first and act after `ctx.input` returns.
 - **Win32 `ShowWindowAsync` vs `ViewportCommand::Visible`**: `winit`/`eframe` stops pumping `ui()` while hidden via `Visible(false)`, so `HWND` visibility is controlled directly via `ShowWindowAsync` + `force_foreground_win32`.
 - **Fixed `ScrollArea` height**: Always wrap `ScrollArea` in `ui.allocate_ui(...)` with `.auto_shrink([false, false])` and only call `scroll_to_me` on keyboard navigation to prevent footer jumping/flicker.
+
+## Ship Workflow (`ship`)
+When the user says `ship`:
+1. Bump the patch version in `Cargo.toml`.
+2. Run `cargo test` (also updates `Cargo.lock`) and `cargo build --release`.
+3. Commit all changes, push to `origin/main`, and create + push the `v<version>` tag to trigger the GitHub Actions release build.
+4. Update the local install at `%LOCALAPPDATA%\Programs\Rustseek\rustseek.exe` (stop any running `rustseek`, copy `target\release\rustseek.exe`, and relaunch it).

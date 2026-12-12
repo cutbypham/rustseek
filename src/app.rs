@@ -195,6 +195,20 @@ impl RaycastApp {
         });
     }
 
+    fn toggle_autostart(&mut self) {
+        match autostart::toggle() {
+            Ok(enabled) => {
+                self.autostart_enabled = enabled;
+                self.set_toast(if enabled {
+                    "Start with Windows enabled"
+                } else {
+                    "Start with Windows disabled"
+                });
+            }
+            Err(e) => self.set_toast(e),
+        }
+    }
+
     fn trigger_update_action(&mut self, ctx: &egui::Context) {
         let status = self
             .update_status
@@ -467,17 +481,7 @@ impl RaycastApp {
                     self.apps = discover_apps();
                     self.set_toast(format!("Indexed {} apps", self.apps.len()));
                 }
-                "start_with_windows" => match autostart::toggle() {
-                    Ok(enabled) => {
-                        self.autostart_enabled = enabled;
-                        self.set_toast(if enabled {
-                            "Start with Windows enabled"
-                        } else {
-                            "Start with Windows disabled"
-                        });
-                    }
-                    Err(e) => self.set_toast(e),
-                },
+                "start_with_windows" => self.toggle_autostart(),
                 "keyboard_shortcuts" => {
                     self.mode = Mode::Shortcuts;
                     self.query.clear();
@@ -576,11 +580,13 @@ impl eframe::App for RaycastApp {
             self.mode = Mode::Clipboard;
             self.query.clear();
             self.selected_index = 0;
+            self.scroll_to_selection = true;
             self.focus_search = true;
             self.last_shown = Instant::now();
         } else if self.focus_requested.swap(false, Ordering::SeqCst) {
             self.focus_search = true;
             self.selected_index = 0;
+            self.scroll_to_selection = true;
             self.last_shown = Instant::now();
         }
 
@@ -1136,15 +1142,13 @@ impl eframe::App for RaycastApp {
                             } else {
                                 format!("Hidden ({hidden_count})")
                             };
-                            let btn = egui::Button::new(
-                                RichText::new(label)
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(26, 115, 232)),
-                            )
-                            .fill(Color32::from_rgb(232, 240, 254))
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(12));
-                            if ui.add(btn).clicked() {
+                            if footer_pill(
+                                ui,
+                                &label,
+                                Color32::from_rgb(232, 240, 254),
+                                Color32::from_rgb(26, 115, 232),
+                                None,
+                            ) {
                                 self.mode = if self.mode == Mode::HiddenApps {
                                     Mode::Search
                                 } else {
@@ -1188,19 +1192,84 @@ impl eframe::App for RaycastApp {
                                 Color32::from_rgb(95, 99, 104),
                             ),
                         };
-                        let upd_btn = egui::Button::new(
-                            RichText::new(upd_label).size(11.0).color(upd_fg),
-                        )
-                        .fill(upd_bg)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(12));
-                        if ui.add(upd_btn).clicked() {
+                        if footer_pill(ui, &upd_label, upd_bg, upd_fg, Some("Check for updates")) {
                             self.trigger_update_action(&ctx);
+                        }
+
+                        let (auto_label, auto_bg, auto_fg) = if self.autostart_enabled {
+                            (
+                                "Autostart: On",
+                                Color32::from_rgb(230, 244, 234),
+                                Color32::from_rgb(19, 115, 51),
+                            )
+                        } else {
+                            (
+                                "Autostart: Off",
+                                Color32::from_rgb(241, 243, 244),
+                                Color32::from_rgb(95, 99, 104),
+                            )
+                        };
+                        if footer_pill(
+                            ui,
+                            auto_label,
+                            auto_bg,
+                            auto_fg,
+                            Some("Toggle Start with Windows"),
+                        ) {
+                            self.toggle_autostart();
+                        }
+
+                        let (sc_label, sc_bg, sc_fg) = if self.mode == Mode::Shortcuts {
+                            (
+                                "Back",
+                                Color32::from_rgb(232, 240, 254),
+                                Color32::from_rgb(26, 115, 232),
+                            )
+                        } else {
+                            (
+                                "Shortcuts",
+                                Color32::from_rgb(241, 243, 244),
+                                Color32::from_rgb(95, 99, 104),
+                            )
+                        };
+                        if footer_pill(
+                            ui,
+                            sc_label,
+                            sc_bg,
+                            sc_fg,
+                            Some("View keyboard shortcuts"),
+                        ) {
+                            self.mode = if self.mode == Mode::Shortcuts {
+                                Mode::Search
+                            } else {
+                                Mode::Shortcuts
+                            };
+                            self.query.clear();
+                            self.selected_index = 0;
+                            self.focus_search = true;
                         }
                     });
                 });
             });
     }
+}
+
+fn footer_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    bg: Color32,
+    fg: Color32,
+    tooltip: Option<&str>,
+) -> bool {
+    let btn = egui::Button::new(RichText::new(label).size(11.0).color(fg))
+        .fill(bg)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(12));
+    let mut resp = ui.add(btn);
+    if let Some(tip) = tooltip {
+        resp = resp.on_hover_text(tip);
+    }
+    resp.clicked()
 }
 
 fn render_result_row(
