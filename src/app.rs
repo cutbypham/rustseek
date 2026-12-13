@@ -1555,8 +1555,17 @@ fn render_result_row(
     show_action_button: bool,
     action_label: &str,
 ) -> (bool, bool) {
+    let approx_row_rect =
+        egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 44.0));
+    let is_hovered = ui.rect_contains_pointer(approx_row_rect);
+    if is_hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
     let (bg, border) = if selected {
         (palette.selected_bg, Stroke::new(1.0, palette.selected_border))
+    } else if is_hovered {
+        (palette.surface_container, Stroke::new(1.0, palette.border))
     } else {
         (Color32::TRANSPARENT, Stroke::NONE)
     };
