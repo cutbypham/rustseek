@@ -422,7 +422,7 @@ impl RaycastApp {
             let base_score = if q.is_empty() {
                 Some(0)
             } else {
-                self.matcher.fuzzy_match(&app.name, q)
+                fuzzy_match_with_acronym(&self.matcher, &app.name, q)
             };
             if let Some(base) = base_score {
                 let badge = if total_usage > 0 {
@@ -458,7 +458,7 @@ impl RaycastApp {
             let base_score = if q.is_empty() {
                 Some(0)
             } else {
-                self.matcher.fuzzy_match(cmd.title, q).or_else(|| {
+                fuzzy_match_with_acronym(&self.matcher, cmd.title, q).or_else(|| {
                     self.matcher
                         .fuzzy_match(cmd.subtitle, q)
                         .map(|s| s / 2)
@@ -1665,6 +1665,36 @@ fn render_result_row(
         egui::Sense::click(),
     );
     (interactive.clicked(), action_clicked)
+}
+
+/// Matches `query` against `title` using `SkimMatcherV2`, plus an acronym bonus
+/// so queries like `"poe 2"` or `"poe2"` match `"Path of Exile 2"` strongly.
+fn fuzzy_match_with_acronym(matcher: &SkimMatcherV2, title: &str, query: &str) -> Option<i64> {
+    let direct = matcher.fuzzy_match(title, query);
+    let acronym: String = title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .filter_map(|w| w.chars().next())
+        .collect();
+    let q_compact: String = query
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    let acronym_score = if !q_compact.is_empty() && acronym.to_ascii_lowercase().starts_with(&q_compact)
+    {
+        Some(120 + (q_compact.len() as i64 * 20))
+    } else {
+        matcher.fuzzy_match(&acronym, &q_compact)
+    };
+
+    match (direct, acronym_score) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 fn configure_theme_style(ctx: &egui::Context, dark: bool) {
