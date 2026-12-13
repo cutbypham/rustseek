@@ -1144,7 +1144,7 @@ impl eframe::App for RaycastApp {
                                         is_selected,
                                         is_selected && scroll_now,
                                         quick_num,
-                                        is_app && is_selected,
+                                        is_app,
                                         "Hide",
                                     );
                                     if hide_clicked {
@@ -1646,7 +1646,7 @@ fn render_result_row(
                                 );
                             });
                     }
-                    if show_action_button {
+                    if show_action_button && (selected || is_hovered) {
                         let btn = egui::Button::new(
                             RichText::new(action_label)
                                 .size(11.0)
