@@ -1888,3 +1888,16 @@ fn toggle_win32_window(hwnd: Option<isize>, ctx: &egui::Context, focus_requested
     }
     let _ = (hwnd, ctx, focus_requested);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::fuzzy_match_with_acronym;
+    use fuzzy_matcher::skim::SkimMatcherV2;
+
+    #[test]
+    fn acronym_matches_poe_2() {
+        let matcher = SkimMatcherV2::default();
+        assert!(fuzzy_match_with_acronym(&matcher, "Path of Exile 2", "poe 2").is_some());
+        assert!(fuzzy_match_with_acronym(&matcher, "Path of Exile 2", "poe2").is_some());
+    }
+}
