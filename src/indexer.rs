@@ -7,6 +7,7 @@ pub struct AppEntry {
     pub name: String,
     pub path: PathBuf,
     pub category: String,
+    pub target: Option<LaunchTarget>,
 }
 
 /// Scans standard Windows Start Menu directories and Desktop for `.lnk`, `.url`, and `.exe` entries.
@@ -66,10 +67,15 @@ pub fn discover_apps() -> Vec<AppEntry> {
 
             let dedup_key = name.to_ascii_lowercase();
             if seen_names.insert(dedup_key) {
+                #[cfg(target_os = "windows")]
+                let target = resolve_launch_target(path);
+                #[cfg(not(target_os = "windows"))]
+                let target = None;
                 entries.push(AppEntry {
                     name,
                     path: path.to_path_buf(),
                     category: category.to_string(),
+                    target,
                 });
             }
         }
@@ -125,9 +131,136 @@ pub fn launch_path(path: &Path) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LaunchTarget {
+pub struct LaunchTarget {
     full_path: Option<String>,
     file_name: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RunningApps {
+    full_paths: HashSet<String>,
+    file_names: HashSet<String>,
+}
+
+impl RunningApps {
+    pub fn is_app_running(&self, app: &AppEntry) -> bool {
+        let Some(target) = &app.target else {
+            return false;
+        };
+        if let Some(full) = &target.full_path {
+            if self.full_paths.contains(full) {
+                return true;
+            }
+            if is_ambiguous_exe_name(&target.file_name) {
+                return false;
+            }
+        }
+        self.file_names.contains(&target.file_name)
+    }
+}
+
+/// Captures a lightweight snapshot of processes that currently own a visible top-level window.
+pub fn snapshot_running_apps() -> RunningApps {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::core::BOOL;
+        use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+            IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        };
+
+        struct SnapshotState {
+            own_pid: u32,
+            seen_pids: HashSet<u32>,
+            running: RunningApps,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            unsafe {
+                let state = &mut *(lparam as *mut SnapshotState);
+
+                if IsWindowVisible(hwnd) == 0 {
+                    return 1;
+                }
+
+                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                if (ex_style & WS_EX_TOOLWINDOW) != 0 && (ex_style & WS_EX_APPWINDOW) == 0 {
+                    return 1;
+                }
+                if !GetWindow(hwnd, GW_OWNER).is_null() && (ex_style & WS_EX_APPWINDOW) == 0 {
+                    return 1;
+                }
+
+                if IsIconic(hwnd) == 0 {
+                    let mut rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    if GetWindowRect(hwnd, &mut rect) == 0
+                        || (rect.right - rect.left) <= 0
+                        || (rect.bottom - rect.top) <= 0
+                    {
+                        return 1;
+                    }
+                }
+
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid == 0 || pid == state.own_pid || !state.seen_pids.insert(pid) {
+                    return 1;
+                }
+
+                let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if proc_handle.is_null() {
+                    return 1;
+                }
+
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len);
+                CloseHandle(proc_handle);
+
+                if ok == 0 || len == 0 {
+                    return 1;
+                }
+
+                let proc_path = normalize_win_path(&String::from_utf16_lossy(&buf[..len as usize]));
+                if let Some(proc_file) = Path::new(&proc_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                {
+                    if !proc_file.is_empty() {
+                        state.running.file_names.insert(proc_file.to_string());
+                    }
+                }
+                state.running.full_paths.insert(proc_path);
+
+                1
+            }
+        }
+
+        let mut state = SnapshotState {
+            own_pid: std::process::id(),
+            seen_pids: HashSet::new(),
+            running: RunningApps::default(),
+        };
+
+        unsafe {
+            EnumWindows(Some(enum_proc), &mut state as *mut SnapshotState as LPARAM);
+        }
+
+        state.running
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        RunningApps::default()
+    }
 }
 
 fn normalize_win_path(p: &str) -> String {
@@ -150,7 +283,20 @@ fn is_generic_host_exe(file_name_lower: &str) -> bool {
             | "msiexec.exe"
             | "conhost.exe"
             | "update.exe"
+            | "javaw.exe"
+            | "java.exe"
+            | "python.exe"
+            | "pythonw.exe"
+            | "node.exe"
     )
+}
+
+fn is_ambiguous_exe_name(file_name_lower: &str) -> bool {
+    is_generic_host_exe(file_name_lower)
+        || matches!(
+            file_name_lower,
+            "launcher.exe" | "app.exe" | "main.exe" | "client.exe" | "start.exe" | "electron.exe"
+        )
 }
 
 fn parse_squirrel_process_start(args: &str) -> Option<String> {
@@ -474,7 +620,11 @@ fn expand_env_vars(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_generic_host_exe, normalize_win_path, parse_squirrel_process_start};
+    use super::{
+        is_generic_host_exe, normalize_win_path, parse_squirrel_process_start, AppEntry,
+        LaunchTarget, RunningApps,
+    };
+    use std::path::PathBuf;
 
     #[test]
     fn parses_squirrel_process_start_args() {
@@ -501,6 +651,66 @@ mod tests {
     fn identifies_generic_host_executables() {
         assert!(is_generic_host_exe("cmd.exe"));
         assert!(is_generic_host_exe("update.exe"));
+        assert!(is_generic_host_exe("python.exe"));
         assert!(!is_generic_host_exe("code.exe"));
+    }
+
+    #[test]
+    fn matches_running_apps_accurately() {
+        let mut running = RunningApps::default();
+        running
+            .full_paths
+            .insert(r"c:\program files\microsoft vs code\code.exe".to_string());
+        running.file_names.insert("code.exe".to_string());
+        running
+            .full_paths
+            .insert(r"c:\users\me\appdata\local\discord\app-1.0\discord.exe".to_string());
+        running.file_names.insert("discord.exe".to_string());
+        running
+            .full_paths
+            .insert(r"c:\games\gamea\launcher.exe".to_string());
+        running.file_names.insert("launcher.exe".to_string());
+
+        let vscode = AppEntry {
+            name: "Visual Studio Code".into(),
+            path: PathBuf::from(r"C:\ProgramData\...\VS Code.lnk"),
+            category: "Application".into(),
+            target: Some(LaunchTarget {
+                full_path: Some(r"c:\program files\microsoft vs code\code.exe".to_string()),
+                file_name: "code.exe".to_string(),
+            }),
+        };
+        let discord = AppEntry {
+            name: "Discord".into(),
+            path: PathBuf::from(r"C:\Users\me\...\Discord.lnk"),
+            category: "Application".into(),
+            target: Some(LaunchTarget {
+                full_path: None,
+                file_name: "discord.exe".to_string(),
+            }),
+        };
+        let other_launcher = AppEntry {
+            name: "Game B".into(),
+            path: PathBuf::from(r"C:\Users\me\...\Game B.lnk"),
+            category: "Application".into(),
+            target: Some(LaunchTarget {
+                full_path: Some(r"c:\games\gameb\launcher.exe".to_string()),
+                file_name: "launcher.exe".to_string(),
+            }),
+        };
+        let notepad = AppEntry {
+            name: "Notepad".into(),
+            path: PathBuf::from(r"C:\Windows\notepad.exe"),
+            category: "Application".into(),
+            target: Some(LaunchTarget {
+                full_path: Some(r"c:\windows\notepad.exe".to_string()),
+                file_name: "notepad.exe".to_string(),
+            }),
+        };
+
+        assert!(running.is_app_running(&vscode));
+        assert!(running.is_app_running(&discord));
+        assert!(!running.is_app_running(&other_launcher));
+        assert!(!running.is_app_running(&notepad));
     }
 }

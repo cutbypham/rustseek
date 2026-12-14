@@ -102,6 +102,8 @@ impl AppStore {
     }
 }
 
+pub const RUNNING_SCORE_BOOST: i64 = 400;
+
 /// Computes a popularity-boosted fuzzy score using both overall launch count
 /// and query-specific selection count.
 pub fn score_with_usage(fuzzy_score: i64, total_usage: u32, query_usage: u32) -> i64 {
@@ -110,9 +112,21 @@ pub fn score_with_usage(fuzzy_score: i64, total_usage: u32, query_usage: u32) ->
     fuzzy_score + total_boost + query_boost
 }
 
+/// Adds a running-application boost on top of `score_with_usage` so currently open apps
+/// rank higher when searching.
+pub fn score_with_usage_and_running(
+    fuzzy_score: i64,
+    total_usage: u32,
+    query_usage: u32,
+    is_running: bool,
+) -> i64 {
+    let running_boost = if is_running { RUNNING_SCORE_BOOST } else { 0 };
+    score_with_usage(fuzzy_score, total_usage, query_usage) + running_boost
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{score_with_usage, AppStore};
+    use super::{score_with_usage, score_with_usage_and_running, AppStore};
     use std::path::Path;
 
     #[test]
@@ -131,5 +145,17 @@ mod tests {
         assert!(score_with_usage(50, 5, 0) > score_with_usage(50, 0, 0));
         assert!(score_with_usage(50, 1, 2) > score_with_usage(50, 3, 0));
         assert_eq!(score_with_usage(50, 100, 100), 590);
+    }
+
+    #[test]
+    fn boosts_running_apps_higher() {
+        assert!(
+            score_with_usage_and_running(50, 0, 0, true)
+                > score_with_usage_and_running(50, 5, 2, false)
+        );
+        assert!(
+            score_with_usage_and_running(80, 1, 0, true)
+                > score_with_usage_and_running(50, 0, 0, true)
+        );
     }
 }

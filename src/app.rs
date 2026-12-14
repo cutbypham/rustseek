@@ -4,8 +4,8 @@ use crate::clipboard::{ClipboardEntry, ClipboardHistory};
 use crate::commands::{open_settings_uri, BUILTIN_COMMANDS};
 use crate::hotkey::{paste_ctrl_v, start_hotkey_listener, HotkeyEvent};
 use crate::icons::{windows_settings_icon_path, IconCache};
-use crate::indexer::{discover_apps, launch_or_focus_app, AppEntry};
-use crate::store::{score_with_usage, AppStore};
+use crate::indexer::{discover_apps, launch_or_focus_app, snapshot_running_apps, AppEntry, RunningApps};
+use crate::store::{score_with_usage, score_with_usage_and_running, AppStore};
 use crate::updater::{
     check_latest_release, download_and_launch_installer, ReleaseInfo, UpdateStatus, CURRENT_VERSION,
 };
@@ -151,10 +151,13 @@ pub struct RaycastApp {
     mode: Mode,
     selected_index: usize,
     apps: Vec<AppEntry>,
+    running_apps: RunningApps,
     cached_search_results: Vec<SearchResult>,
     results_dirty: bool,
     shared_apps: Arc<Mutex<Vec<AppEntry>>>,
     apps_updated: Arc<AtomicBool>,
+    shared_running_apps: Arc<Mutex<RunningApps>>,
+    running_apps_updated: Arc<AtomicBool>,
     refresh_tx: mpsc::Sender<()>,
     store: AppStore,
     icons: IconCache,
@@ -214,14 +217,45 @@ impl RaycastApp {
             });
         }
 
+        let initial_running = snapshot_running_apps();
+        let shared_running_apps = Arc::new(Mutex::new(initial_running.clone()));
+        let running_apps_updated = Arc::new(AtomicBool::new(false));
+        let (running_tx, running_rx) = mpsc::channel::<()>();
+
+        {
+            let shared_clone = Arc::clone(&shared_running_apps);
+            let updated_clone = Arc::clone(&running_apps_updated);
+            let ctx_running = cc.egui_ctx.clone();
+            let mut last_running = initial_running.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let _ = running_rx.recv_timeout(Duration::from_millis(1500));
+                    while running_rx.try_recv().is_ok() {}
+                    let fresh = snapshot_running_apps();
+                    if fresh != last_running {
+                        last_running = fresh.clone();
+                        if let Ok(mut guard) = shared_clone.lock() {
+                            *guard = fresh;
+                            updated_clone.store(true, Ordering::SeqCst);
+                            if is_win32_visible(hwnd) {
+                                ctx_running.request_repaint();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         let focus_requested = Arc::new(AtomicBool::new(true));
         let open_clipboard_requested = Arc::new(AtomicBool::new(false));
 
         let ctx_clone = cc.egui_ctx.clone();
         let focus_clone = Arc::clone(&focus_requested);
         let clip_clone = Arc::clone(&open_clipboard_requested);
+        let running_on_open = running_tx.clone();
         start_hotkey_listener(move |ev| match ev {
             HotkeyEvent::ToggleLauncher => {
+                let _ = running_on_open.send(());
                 toggle_win32_window(hwnd, &ctx_clone, &focus_clone);
             }
             HotkeyEvent::OpenClipboard => {
@@ -272,10 +306,13 @@ impl RaycastApp {
             mode: Mode::Search,
             selected_index: 0,
             apps: initial_apps,
+            running_apps: initial_running,
             cached_search_results: Vec::new(),
             results_dirty: true,
             shared_apps,
             apps_updated,
+            shared_running_apps,
+            running_apps_updated,
             refresh_tx,
             store,
             icons: IconCache::new(),
@@ -463,19 +500,25 @@ impl RaycastApp {
                 fuzzy_match_with_acronym(&self.matcher, &app.name, q)
             };
             if let Some(base) = base_score {
+                let is_running = self.running_apps.is_app_running(app);
                 let badge = if total_usage > 0 {
                     format!("{} · {}x", app.category, total_usage)
                 } else {
                     app.category.clone()
                 };
                 let (section, score) = if q.is_empty() {
-                    if total_usage > 0 {
+                    if is_running {
+                        ("Running", 2_000_000 + total_usage as i64)
+                    } else if total_usage > 0 {
                         ("Most Used", 1_000_000 + total_usage as i64)
                     } else {
                         ("A–Z", 0)
                     }
                 } else {
-                    ("", score_with_usage(base, total_usage, query_usage))
+                    (
+                        "",
+                        score_with_usage_and_running(base, total_usage, query_usage, is_running),
+                    )
                 };
                 results.push(SearchResult {
                     title: app.name.clone(),
@@ -794,6 +837,12 @@ impl eframe::App for RaycastApp {
         if self.apps_updated.swap(false, Ordering::SeqCst) {
             if let Ok(mut guard) = self.shared_apps.lock() {
                 std::mem::swap(&mut self.apps, &mut *guard);
+                self.results_dirty = true;
+            }
+        }
+        if self.running_apps_updated.swap(false, Ordering::SeqCst) {
+            if let Ok(guard) = self.shared_running_apps.lock() {
+                self.running_apps = guard.clone();
                 self.results_dirty = true;
             }
         }
