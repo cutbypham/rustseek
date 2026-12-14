@@ -267,13 +267,14 @@ fn resolve_launch_target(path: &Path) -> Option<LaunchTarget> {
 #[cfg(target_os = "windows")]
 fn find_running_window(target: &LaunchTarget) -> Option<isize> {
     use windows_sys::core::BOOL;
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId,
-        IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        EnumWindows, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+        IsHungAppWindow, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW,
     };
 
     struct SearchState<'a> {
@@ -288,9 +289,6 @@ fn find_running_window(target: &LaunchTarget) -> Option<isize> {
         let state = &mut *(lparam as *mut SearchState<'_>);
 
         if IsWindowVisible(hwnd) == 0 {
-            return 1;
-        }
-        if GetWindowTextLengthW(hwnd) <= 0 {
             return 1;
         }
 
@@ -339,7 +337,26 @@ fn find_running_window(target: &LaunchTarget) -> Option<isize> {
             return 1;
         }
 
+        if IsHungAppWindow(hwnd) != 0 {
+            return 1;
+        }
+
         let is_minimized = IsIconic(hwnd) != 0;
+        if !is_minimized {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rect) == 0
+                || (rect.right - rect.left) <= 0
+                || (rect.bottom - rect.top) <= 0
+            {
+                return 1;
+            }
+        }
+
         let rank = match (exact_match, is_minimized) {
             (true, false) => 4,
             (true, true) => 3,
@@ -379,8 +396,8 @@ fn focus_window_win32(h: isize) {
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
-        GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_RESTORE,
-        SW_SHOW,
+        GetWindowThreadProcessId, IsHungAppWindow, IsIconic, SetForegroundWindow, ShowWindowAsync,
+        ASFW_ANY, SW_RESTORE,
     };
 
     let hwnd = h as HWND;
@@ -388,19 +405,21 @@ fn focus_window_win32(h: isize) {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
 
         if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            ShowWindow(hwnd, SW_SHOW);
+            ShowWindowAsync(hwnd, SW_RESTORE);
         }
 
         let fg = GetForegroundWindow();
         let cur_tid = GetCurrentThreadId();
-        let fg_tid = if !fg.is_null() {
+        let fg_tid = if !fg.is_null() && IsHungAppWindow(fg) == 0 {
             GetWindowThreadProcessId(fg, std::ptr::null_mut())
         } else {
             0
         };
-        let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+        let target_tid = if IsHungAppWindow(hwnd) == 0 {
+            GetWindowThreadProcessId(hwnd, std::ptr::null_mut())
+        } else {
+            0
+        };
 
         let attached_fg =
             fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;

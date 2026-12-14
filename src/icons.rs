@@ -13,6 +13,10 @@ impl IconCache {
         }
     }
 
+    pub fn is_cached(&self, path: &Path) -> bool {
+        self.textures.contains_key(path)
+    }
+
     pub fn get_or_load(&mut self, ctx: &egui::Context, path: &Path) -> Option<TextureHandle> {
         if let Some(cached) = self.textures.get(path) {
             return cached.clone();

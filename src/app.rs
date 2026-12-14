@@ -158,11 +158,11 @@ pub struct RaycastApp {
     refresh_tx: mpsc::Sender<()>,
     store: AppStore,
     icons: IconCache,
+    builtin_icon_paths: HashMap<&'static str, PathBuf>,
     clipboard_textures: HashMap<u64, TextureHandle>,
-    settings_icon_path: Option<PathBuf>,
+    row_height_estimate: f32,
     matcher: SkimMatcherV2,
     clipboard: ClipboardHistory,
-    last_clipboard_poll: Instant,
     hwnd: Option<isize>,
     hotkey_label: &'static str,
     focus_requested: Arc<AtomicBool>,
@@ -220,10 +220,8 @@ impl RaycastApp {
         let ctx_clone = cc.egui_ctx.clone();
         let focus_clone = Arc::clone(&focus_requested);
         let clip_clone = Arc::clone(&open_clipboard_requested);
-        let refresh_on_open = refresh_tx.clone();
         start_hotkey_listener(move |ev| match ev {
             HotkeyEvent::ToggleLauncher => {
-                let _ = refresh_on_open.send(());
                 toggle_win32_window(hwnd, &ctx_clone, &focus_clone);
             }
             HotkeyEvent::OpenClipboard => {
@@ -231,6 +229,40 @@ impl RaycastApp {
                 show_win32_window(hwnd, &ctx_clone, &focus_clone);
             }
         });
+
+        #[cfg(target_os = "windows")]
+        {
+            let ctx_clip = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let mut last_seq = unsafe {
+                    windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+                };
+                loop {
+                    std::thread::sleep(Duration::from_millis(600));
+                    let seq = unsafe {
+                        windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+                    };
+                    if seq != last_seq {
+                        last_seq = seq;
+                        ctx_clip.request_repaint();
+                    }
+                }
+            });
+        }
+
+        let settings_icon_path = windows_settings_icon_path();
+        let windir = std::env::var("WINDIR").ok().map(PathBuf::from);
+        let mut builtin_icon_paths = HashMap::new();
+        for cmd in BUILTIN_COMMANDS {
+            let resolved = cmd
+                .cpl_file
+                .and_then(|file| windir.as_ref().map(|w| w.join("System32").join(file)))
+                .filter(|p| p.exists())
+                .or_else(|| settings_icon_path.clone());
+            if let Some(p) = resolved {
+                builtin_icon_paths.insert(cmd.id, p);
+            }
+        }
 
         let update_status = Arc::new(Mutex::new(UpdateStatus::Idle));
         let pending_toast = Arc::new(Mutex::new(None));
@@ -247,11 +279,11 @@ impl RaycastApp {
             refresh_tx,
             store,
             icons: IconCache::new(),
+            builtin_icon_paths,
             clipboard_textures: HashMap::new(),
-            settings_icon_path: windows_settings_icon_path(),
+            row_height_estimate: 48.0,
             matcher: SkimMatcherV2::default(),
             clipboard: ClipboardHistory::new(),
-            last_clipboard_poll: Instant::now(),
             hwnd,
             hotkey_label,
             focus_requested,
@@ -387,6 +419,7 @@ impl RaycastApp {
         self.query.clear();
         self.mode = Mode::Search;
         self.selected_index = 0;
+        self.scroll_to_selection = true;
         self.results_dirty = true;
         #[cfg(target_os = "windows")]
         if let Some(h) = self.hwnd {
@@ -765,34 +798,42 @@ impl eframe::App for RaycastApp {
             }
         }
 
+        let mut just_opened = false;
         if self.open_clipboard_requested.swap(false, Ordering::SeqCst) {
+            self.focus_requested.swap(false, Ordering::SeqCst);
             self.mode = Mode::Clipboard;
             self.query.clear();
             self.selected_index = 0;
             self.scroll_to_selection = true;
             self.focus_search = true;
             self.last_shown = Instant::now();
+            just_opened = true;
         } else if self.focus_requested.swap(false, Ordering::SeqCst) {
             self.focus_search = true;
             self.selected_index = 0;
             self.scroll_to_selection = true;
             self.last_shown = Instant::now();
+            just_opened = true;
         }
+
+        if just_opened {
+            ensure_visible_and_focused_win32(self.hwnd);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
+        // Poll clipboard (fast no-op when GetClipboardSequenceNumber() is unchanged).
+        self.clipboard.poll();
 
         // Auto-hide when clicking outside or focusing another window (after a short grace period
-        // so opening the window has time to acquire foreground focus).
-        if self.last_shown.elapsed() > Duration::from_millis(250) && !is_win32_foreground(self.hwnd)
+        // so opening the window has time to acquire foreground focus). Paint this frame so the
+        // swapchain retains the clean reset UI instead of a blank clear_color frame.
+        if !just_opened
+            && is_win32_visible(self.hwnd)
+            && self.last_shown.elapsed() > Duration::from_millis(250)
+            && !is_win32_foreground(self.hwnd)
         {
             self.hide_window(&ctx);
-            return;
         }
-
-        // Poll clipboard periodically
-        if self.last_clipboard_poll.elapsed() >= Duration::from_millis(600) {
-            self.clipboard.poll();
-            self.last_clipboard_poll = Instant::now();
-        }
-        ctx.request_repaint_after(Duration::from_millis(600));
 
         // Clear expired toast and surface any background toast
         let pending_msg = self.pending_toast.lock().ok().and_then(|mut g| g.take());
@@ -803,6 +844,8 @@ impl eframe::App for RaycastApp {
         if let Some((_, at)) = &self.status_toast {
             if at.elapsed() > Duration::from_secs(2) {
                 self.status_toast = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
             }
         }
 
@@ -1056,6 +1099,12 @@ impl eframe::App for RaycastApp {
                             } else {
                                 let mut last_section = "";
                                 let mut clicked_item: Option<SearchResult> = None;
+                                let mut hide_item: Option<(PathBuf, String)> = None;
+                                let mut new_icon_loads = 0usize;
+                                let mut deferred_icons = false;
+                                let row_w = ui.available_width();
+                                let cull_rect = ui.clip_rect().expand(120.0);
+
                                 for (idx, item) in self.cached_search_results.iter().enumerate() {
                                     if !item.section.is_empty() && item.section != last_section {
                                         if !last_section.is_empty() {
@@ -1070,16 +1119,39 @@ impl eframe::App for RaycastApp {
                                         last_section = item.section;
                                     }
                                     let is_selected = idx == self.selected_index;
+                                    let est_rect = egui::Rect::from_min_size(
+                                        ui.cursor().min,
+                                        Vec2::new(row_w, self.row_height_estimate),
+                                    );
+                                    let must_render = (is_selected && scroll_now)
+                                        || cull_rect.intersects(est_rect);
+                                    if !must_render {
+                                        ui.allocate_exact_size(
+                                            Vec2::new(row_w, self.row_height_estimate),
+                                            egui::Sense::hover(),
+                                        );
+                                        continue;
+                                    }
+
+                                    let is_app = matches!(item.kind, ResultKind::App { .. });
                                     let icon = match &item.kind {
-                                        ResultKind::App { path } => self
-                                            .icons
-                                            .get_or_load(&ctx, path)
-                                            .map(RowIcon::Texture)
-                                            .unwrap_or(RowIcon::Glyph {
+                                        ResultKind::App { path } => {
+                                            let cached = self.icons.is_cached(path);
+                                            let tex = if cached || new_icon_loads < 6 {
+                                                if !cached {
+                                                    new_icon_loads += 1;
+                                                }
+                                                self.icons.get_or_load(&ctx, path)
+                                            } else {
+                                                deferred_icons = true;
+                                                None
+                                            };
+                                            tex.map(RowIcon::Texture).unwrap_or(RowIcon::Glyph {
                                                 text: "A",
                                                 bg: palette.pill_neutral_bg,
                                                 fg: palette.pill_neutral_fg,
-                                            }),
+                                            })
+                                        }
                                         ResultKind::Calculator { .. } => RowIcon::Glyph {
                                             text: "=",
                                             bg: palette.pill_yellow_bg,
@@ -1117,29 +1189,23 @@ impl eframe::App for RaycastApp {
                                                 fg: palette.pill_blue_fg,
                                             },
                                             _ => {
-                                                let icon_path = BUILTIN_COMMANDS
-                                                    .iter()
-                                                    .find(|c| c.id == *id)
-                                                    .and_then(|c| c.cpl_file)
-                                                    .and_then(|file| {
-                                                        std::env::var("WINDIR").ok().map(|w| {
-                                                            PathBuf::from(w)
-                                                                .join("System32")
-                                                                .join(file)
-                                                        })
-                                                    })
-                                                    .filter(|p| p.exists())
-                                                    .or_else(|| self.settings_icon_path.clone());
-
-                                                icon_path
-                                                    .as_deref()
-                                                    .and_then(|p| self.icons.get_or_load(&ctx, p))
-                                                    .map(RowIcon::Texture)
-                                                    .unwrap_or(RowIcon::Glyph {
-                                                        text: "S",
-                                                        bg: Color32::from_rgb(232, 240, 254),
-                                                        fg: Color32::from_rgb(26, 115, 232),
-                                                    })
+                                                let tex = self.builtin_icon_paths.get(id).and_then(|p| {
+                                                    let cached = self.icons.is_cached(p);
+                                                    if cached || new_icon_loads < 6 {
+                                                        if !cached {
+                                                            new_icon_loads += 1;
+                                                        }
+                                                        self.icons.get_or_load(&ctx, p)
+                                                    } else {
+                                                        deferred_icons = true;
+                                                        None
+                                                    }
+                                                });
+                                                tex.map(RowIcon::Texture).unwrap_or(RowIcon::Glyph {
+                                                    text: "S",
+                                                    bg: Color32::from_rgb(232, 240, 254),
+                                                    fg: Color32::from_rgb(26, 115, 232),
+                                                })
                                             }
                                         },
                                     };
@@ -1148,7 +1214,7 @@ impl eframe::App for RaycastApp {
                                     } else {
                                         None
                                     };
-                                    let (clicked, _) = render_result_row(
+                                    let (clicked, hide_clicked, row_h) = render_result_row(
                                         ui,
                                         &palette,
                                         icon,
@@ -1158,14 +1224,26 @@ impl eframe::App for RaycastApp {
                                         is_selected,
                                         is_selected && scroll_now,
                                         quick_num,
-                                        false,
-                                        "",
+                                        is_app,
+                                        "Hide",
                                     );
-                                    if clicked {
+                                    if row_h > 10.0 {
+                                        self.row_height_estimate = row_h;
+                                    }
+                                    if hide_clicked {
+                                        if let ResultKind::App { path } = &item.kind {
+                                            hide_item = Some((path.clone(), item.title.clone()));
+                                        }
+                                    } else if clicked {
                                         clicked_item = Some(item.clone());
                                     }
                                 }
-                                if let Some(item) = clicked_item {
+                                if deferred_icons {
+                                    ctx.request_repaint();
+                                }
+                                if let Some((path, title)) = hide_item {
+                                    self.hide_app_entry(&path, &title);
+                                } else if let Some(item) = clicked_item {
                                     self.execute_search_result(item, &ctx);
                                     self.results_dirty = true;
                                 }
@@ -1229,7 +1307,7 @@ impl eframe::App for RaycastApp {
                                     } else {
                                         None
                                     };
-                                    let (clicked, _) = render_result_row(
+                                    let (clicked, _, _) = render_result_row(
                                         ui,
                                         &palette,
                                         icon,
@@ -1275,7 +1353,7 @@ impl eframe::App for RaycastApp {
                                     } else {
                                         None
                                     };
-                                    let (clicked, _) = render_result_row(
+                                    let (clicked, _, _) = render_result_row(
                                         ui,
                                         &palette,
                                         icon,
@@ -1569,7 +1647,7 @@ fn render_result_row(
     quick_num: Option<usize>,
     show_action_button: bool,
     action_label: &str,
-) -> (bool, bool) {
+) -> (bool, bool, f32) {
     let approx_row_rect =
         egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 44.0));
     let is_hovered = ui.rect_contains_pointer(approx_row_rect);
@@ -1688,7 +1766,7 @@ fn render_result_row(
         ui.make_persistent_id(format!("{title}:{subtitle}")),
         egui::Sense::click(),
     );
-    (interactive.clicked(), action_clicked)
+    (interactive.clicked(), action_clicked, response.rect.height())
 }
 
 /// Matches `query` against `title` using `SkimMatcherV2`, plus an acronym bonus
@@ -1827,6 +1905,33 @@ fn center_win32_window(hwnd: Option<isize>) {
     let _ = hwnd;
 }
 
+fn is_win32_visible(hwnd: Option<isize>) -> bool {
+    #[cfg(target_os = "windows")]
+    if let Some(h) = hwnd {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        unsafe {
+            return IsWindowVisible(h as HWND) != 0;
+        }
+    }
+    let _ = hwnd;
+    true
+}
+
+fn ensure_visible_and_focused_win32(hwnd: Option<isize>) {
+    #[cfg(target_os = "windows")]
+    if let Some(h) = hwnd {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
+        unsafe {
+            ShowWindow(h as HWND, SW_SHOW);
+        }
+        force_foreground_win32(Some(h));
+        return;
+    }
+    let _ = hwnd;
+}
+
 fn is_win32_foreground(hwnd: Option<isize>) -> bool {
     #[cfg(target_os = "windows")]
     if let Some(h) = hwnd {
@@ -1880,14 +1985,13 @@ fn show_win32_window(hwnd: Option<isize>, ctx: &egui::Context, focus_requested: 
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_SHOW};
         let hwnd = h as HWND;
+        focus_requested.store(true, Ordering::SeqCst);
         unsafe {
             center_win32_window(Some(h));
             ShowWindowAsync(hwnd, SW_SHOW);
         }
-        force_foreground_win32(Some(h));
-        focus_requested.store(true, Ordering::SeqCst);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
+        force_foreground_win32(Some(h));
         return;
     }
     let _ = (hwnd, ctx, focus_requested);
