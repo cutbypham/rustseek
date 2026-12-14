@@ -89,6 +89,20 @@ fn is_noise_shortcut(name: &str) -> bool {
         || lower.contains("release notes")
 }
 
+/// Launches an application, or focuses its existing window if it is already running.
+pub fn launch_or_focus_app(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(target) = resolve_launch_target(path) {
+            if let Some(hwnd) = find_running_window(&target) {
+                focus_window_win32(hwnd);
+                return Ok(());
+            }
+        }
+    }
+    launch_path(path)
+}
+
 /// Launches a file or shortcut using the Windows shell (`cmd /C start "" <path>`).
 pub fn launch_path(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
@@ -107,5 +121,367 @@ pub fn launch_path(path: &Path) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
         Err(format!("Unsupported OS for launching {}", path.display()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchTarget {
+    full_path: Option<String>,
+    file_name: String,
+}
+
+fn normalize_win_path(p: &str) -> String {
+    let trimmed = p.trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    stripped.to_ascii_lowercase()
+}
+
+fn is_generic_host_exe(file_name_lower: &str) -> bool {
+    matches!(
+        file_name_lower,
+        "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+            | "mshta.exe"
+            | "rundll32.exe"
+            | "regsvr32.exe"
+            | "msiexec.exe"
+            | "conhost.exe"
+            | "update.exe"
+    )
+}
+
+fn parse_squirrel_process_start(args: &str) -> Option<String> {
+    let mut parts = args.split_whitespace();
+    while let Some(part) = parts.next() {
+        if part.eq_ignore_ascii_case("--processStart")
+            || part.eq_ignore_ascii_case("-processStart")
+        {
+            if let Some(exe) = parts.next() {
+                let cleaned = exe.trim_matches('"').trim();
+                if cleaned.to_ascii_lowercase().ends_with(".exe") {
+                    return Some(cleaned.to_ascii_lowercase());
+                }
+            }
+        } else if let Some(val) = part.strip_prefix("--processStart=") {
+            let cleaned = val.trim_matches('"').trim();
+            if cleaned.to_ascii_lowercase().ends_with(".exe") {
+                return Some(cleaned.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_launch_target(path: &Path) -> Option<LaunchTarget> {
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    if ext.eq_ignore_ascii_case("exe") {
+        let file_name = path.file_name()?.to_str()?.to_ascii_lowercase();
+        if is_generic_host_exe(&file_name) {
+            return None;
+        }
+        return Some(LaunchTarget {
+            full_path: Some(normalize_win_path(&path.to_string_lossy())),
+            file_name,
+        });
+    }
+
+    if !ext.eq_ignore_ascii_case("lnk") {
+        return None;
+    }
+
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::Interface;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        IPersistFile, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    let wide_lnk: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let link: IShellLinkW =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        persist
+            .Load(windows::core::PCWSTR(wide_lnk.as_ptr()), STGM_READ)
+            .ok()?;
+
+        let mut target_buf = [0u16; 260];
+        if link
+            .GetPath(&mut target_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .is_err()
+        {
+            return None;
+        }
+        let raw_target = utf16_slice_to_string(&target_buf);
+        if raw_target.is_empty() {
+            return None;
+        }
+        let expanded = expand_env_vars(&raw_target);
+        let target_path = Path::new(&expanded);
+        let file_name = target_path
+            .file_name()
+            .and_then(|n| n.to_str())?
+            .to_ascii_lowercase();
+
+        let mut args_buf = [0u16; 512];
+        let args = if link.GetArguments(&mut args_buf).is_ok() {
+            utf16_slice_to_string(&args_buf)
+        } else {
+            String::new()
+        };
+
+        if file_name == "update.exe" {
+            if let Some(real_exe) = parse_squirrel_process_start(&args) {
+                return Some(LaunchTarget {
+                    full_path: None,
+                    file_name: real_exe,
+                });
+            }
+            return None;
+        }
+
+        if is_generic_host_exe(&file_name) && !args.is_empty() {
+            return None;
+        }
+
+        if !file_name.ends_with(".exe") {
+            return None;
+        }
+
+        Some(LaunchTarget {
+            full_path: Some(normalize_win_path(&expanded)),
+            file_name,
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn find_running_window(target: &LaunchTarget) -> Option<isize> {
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    };
+
+    struct SearchState<'a> {
+        target: &'a LaunchTarget,
+        own_pid: u32,
+        best_hwnd: Option<isize>,
+        best_rank: u8, // higher is better: 4 = exact+visible, 3 = exact+minimized, 2 = name+visible, 1 = name+minimized
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+        let state = &mut *(lparam as *mut SearchState<'_>);
+
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        if GetWindowTextLengthW(hwnd) <= 0 {
+            return 1;
+        }
+
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW) != 0 && (ex_style & WS_EX_APPWINDOW) == 0 {
+            return 1;
+        }
+        if !GetWindow(hwnd, GW_OWNER).is_null() && (ex_style & WS_EX_APPWINDOW) == 0 {
+            return 1;
+        }
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == state.own_pid {
+            return 1;
+        }
+
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_handle.is_null() {
+            return 1;
+        }
+
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(proc_handle);
+
+        if ok == 0 || len == 0 {
+            return 1;
+        }
+
+        let proc_path = normalize_win_path(&String::from_utf16_lossy(&buf[..len as usize]));
+        let proc_file = Path::new(&proc_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+
+        let exact_match = state
+            .target
+            .full_path
+            .as_deref()
+            .is_some_and(|t| t == proc_path);
+        let name_match = proc_file == state.target.file_name;
+
+        if !exact_match && !name_match {
+            return 1;
+        }
+
+        let is_minimized = IsIconic(hwnd) != 0;
+        let rank = match (exact_match, is_minimized) {
+            (true, false) => 4,
+            (true, true) => 3,
+            (false, false) => 2,
+            (false, true) => 1,
+        };
+
+        if rank > state.best_rank {
+            state.best_rank = rank;
+            state.best_hwnd = Some(hwnd as isize);
+            if rank == 4 {
+                return 0; // Best possible match in Z-order; stop enumerating.
+            }
+        }
+
+        1
+        }
+    }
+
+    let mut state = SearchState {
+        target,
+        own_pid: std::process::id(),
+        best_hwnd: None,
+        best_rank: 0,
+    };
+
+    unsafe {
+        EnumWindows(Some(enum_proc), &mut state as *mut SearchState<'_> as LPARAM);
+    }
+
+    state.best_hwnd
+}
+
+#[cfg(target_os = "windows")]
+fn focus_window_win32(h: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+        GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_RESTORE,
+        SW_SHOW,
+    };
+
+    let hwnd = h as HWND;
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.is_null() {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+
+        if attached_target {
+            AttachThreadInput(cur_tid, target_tid, 0);
+        }
+        if attached_fg {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn utf16_slice_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if let Ok(val) = std::env::var(var_name) {
+                out.push_str(&val);
+            } else {
+                out.push('%');
+                out.push_str(var_name);
+                out.push('%');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_generic_host_exe, normalize_win_path, parse_squirrel_process_start};
+
+    #[test]
+    fn parses_squirrel_process_start_args() {
+        assert_eq!(
+            parse_squirrel_process_start("--processStart Discord.exe"),
+            Some("discord.exe".to_string())
+        );
+        assert_eq!(
+            parse_squirrel_process_start(r#"--processStart="Slack.exe" --foo"#),
+            Some("slack.exe".to_string())
+        );
+        assert_eq!(parse_squirrel_process_start("--silent"), None);
+    }
+
+    #[test]
+    fn normalizes_windows_paths() {
+        assert_eq!(
+            normalize_win_path(r"\\?\C:\Program Files\App\Foo.EXE "),
+            r"c:\program files\app\foo.exe"
+        );
+    }
+
+    #[test]
+    fn identifies_generic_host_executables() {
+        assert!(is_generic_host_exe("cmd.exe"));
+        assert!(is_generic_host_exe("update.exe"));
+        assert!(!is_generic_host_exe("code.exe"));
     }
 }

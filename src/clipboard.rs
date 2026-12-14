@@ -36,6 +36,7 @@ pub struct ClipboardHistory {
     pub items: VecDeque<ClipboardEntry>,
     last_text: Option<String>,
     last_image_fp: Option<u64>,
+    last_seq: Option<u32>,
 }
 
 impl ClipboardHistory {
@@ -45,6 +46,7 @@ impl ClipboardHistory {
             items: VecDeque::new(),
             last_text: None,
             last_image_fp: None,
+            last_seq: None,
         };
         history.load();
         history.poll();
@@ -172,7 +174,19 @@ impl ClipboardHistory {
     }
 
     /// Polls the system clipboard and records any new text or image entry.
+    /// Uses `GetClipboardSequenceNumber()` on Windows to skip reading when unchanged.
     pub fn poll(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            let seq = unsafe {
+                windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+            };
+            if self.last_seq == Some(seq) {
+                return;
+            }
+            self.last_seq = Some(seq);
+        }
+
         let Some(cb) = self.clipboard.as_mut() else {
             return;
         };

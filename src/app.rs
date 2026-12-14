@@ -4,7 +4,7 @@ use crate::clipboard::{ClipboardEntry, ClipboardHistory};
 use crate::commands::{open_settings_uri, BUILTIN_COMMANDS};
 use crate::hotkey::{paste_ctrl_v, start_hotkey_listener, HotkeyEvent};
 use crate::icons::{windows_settings_icon_path, IconCache};
-use crate::indexer::{discover_apps, launch_path, AppEntry};
+use crate::indexer::{discover_apps, launch_or_focus_app, AppEntry};
 use crate::store::{score_with_usage, AppStore};
 use crate::updater::{
     check_latest_release, download_and_launch_installer, ReleaseInfo, UpdateStatus, CURRENT_VERSION,
@@ -151,6 +151,8 @@ pub struct RaycastApp {
     mode: Mode,
     selected_index: usize,
     apps: Vec<AppEntry>,
+    cached_search_results: Vec<SearchResult>,
+    results_dirty: bool,
     shared_apps: Arc<Mutex<Vec<AppEntry>>>,
     apps_updated: Arc<AtomicBool>,
     refresh_tx: mpsc::Sender<()>,
@@ -238,6 +240,8 @@ impl RaycastApp {
             mode: Mode::Search,
             selected_index: 0,
             apps: initial_apps,
+            cached_search_results: Vec::new(),
+            results_dirty: true,
             shared_apps,
             apps_updated,
             refresh_tx,
@@ -383,6 +387,7 @@ impl RaycastApp {
         self.query.clear();
         self.mode = Mode::Search;
         self.selected_index = 0;
+        self.results_dirty = true;
         #[cfg(target_os = "windows")]
         if let Some(h) = self.hwnd {
             unsafe {
@@ -656,7 +661,7 @@ impl RaycastApp {
                 }
             }
             ResultKind::App { path } => {
-                if let Err(e) = launch_path(&path) {
+                if let Err(e) = launch_or_focus_app(&path) {
                     self.set_toast(e);
                 } else {
                     let key = AppStore::key_for_path(&path);
@@ -669,6 +674,7 @@ impl RaycastApp {
 
     fn hide_app_entry(&mut self, path: &std::path::Path, name: &str) {
         self.store.hide_app(path);
+        self.results_dirty = true;
         self.set_toast(format!("Hid \"{name}\" from search"));
     }
 
@@ -753,8 +759,9 @@ impl eframe::App for RaycastApp {
         let ctx = ui.ctx().clone();
 
         if self.apps_updated.swap(false, Ordering::SeqCst) {
-            if let Ok(guard) = self.shared_apps.lock() {
-                self.apps = guard.clone();
+            if let Ok(mut guard) = self.shared_apps.lock() {
+                std::mem::swap(&mut self.apps, &mut *guard);
+                self.results_dirty = true;
             }
         }
 
@@ -791,6 +798,7 @@ impl eframe::App for RaycastApp {
         let pending_msg = self.pending_toast.lock().ok().and_then(|mut g| g.take());
         if let Some(msg) = pending_msg {
             self.set_toast(msg);
+            self.results_dirty = true;
         }
         if let Some((_, at)) = &self.status_toast {
             if at.elapsed() > Duration::from_secs(2) {
@@ -798,11 +806,10 @@ impl eframe::App for RaycastApp {
             }
         }
 
-        let search_results = if self.mode == Mode::Search {
-            self.build_search_results()
-        } else {
-            Vec::new()
-        };
+        if self.mode == Mode::Search && self.results_dirty {
+            self.cached_search_results = self.build_search_results();
+            self.results_dirty = false;
+        }
         let clipboard_results = if self.mode == Mode::Clipboard {
             self.build_clipboard_results()
         } else {
@@ -829,7 +836,7 @@ impl eframe::App for RaycastApp {
         };
 
         let item_count = match self.mode {
-            Mode::Search => search_results.len(),
+            Mode::Search => self.cached_search_results.len(),
             Mode::Clipboard => clipboard_results.len(),
             Mode::HiddenApps => hidden_results.len(),
             Mode::Shortcuts => shortcut_results.len(),
@@ -845,6 +852,7 @@ impl eframe::App for RaycastApp {
                     self.query.clear();
                     self.selected_index = 0;
                     self.focus_search = true;
+                    self.results_dirty = true;
                 } else {
                     self.hide_window(&ctx);
                 }
@@ -857,6 +865,7 @@ impl eframe::App for RaycastApp {
                 self.query.clear();
                 self.selected_index = 0;
                 self.focus_search = true;
+                self.results_dirty = true;
             }
             KeyboardAction::HideSelected => match self.mode {
                 Mode::Search => {
@@ -864,14 +873,15 @@ impl eframe::App for RaycastApp {
                         title,
                         kind: ResultKind::App { path },
                         ..
-                    }) = search_results.get(self.selected_index)
+                    }) = self.cached_search_results.get(self.selected_index).cloned()
                     {
-                        self.hide_app_entry(path, title);
+                        self.hide_app_entry(&path, &title);
                     }
                 }
                 Mode::HiddenApps => {
                     if let Some(app) = hidden_results.get(self.selected_index) {
                         self.store.unhide_app(&app.path);
+                        self.results_dirty = true;
                         self.set_toast(format!("Restored \"{}\"", app.name));
                     }
                 }
@@ -879,8 +889,11 @@ impl eframe::App for RaycastApp {
             },
             KeyboardAction::Enter => match self.mode {
                 Mode::Search => {
-                    if let Some(selected) = search_results.get(self.selected_index).cloned() {
+                    if let Some(selected) =
+                        self.cached_search_results.get(self.selected_index).cloned()
+                    {
                         self.execute_search_result(selected, &ctx);
+                        self.results_dirty = true;
                     }
                 }
                 Mode::Clipboard => {
@@ -977,6 +990,7 @@ impl eframe::App for RaycastApp {
                             let response = ui.add(edit);
                             if response.changed() {
                                 self.selected_index = 0;
+                                self.results_dirty = true;
                             }
                             if self.focus_search {
                                 response.request_focus();
@@ -1031,7 +1045,7 @@ impl eframe::App for RaycastApp {
                             .max_height(list_height)
                             .show(ui, |ui| match self.mode {
                         Mode::Search => {
-                            if search_results.is_empty() {
+                            if self.cached_search_results.is_empty() {
                                 ui.add_space(24.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
@@ -1041,7 +1055,8 @@ impl eframe::App for RaycastApp {
                                 });
                             } else {
                                 let mut last_section = "";
-                                for (idx, item) in search_results.iter().enumerate() {
+                                let mut clicked_item: Option<SearchResult> = None;
+                                for (idx, item) in self.cached_search_results.iter().enumerate() {
                                     if !item.section.is_empty() && item.section != last_section {
                                         if !last_section.is_empty() {
                                             ui.add_space(6.0);
@@ -1055,7 +1070,6 @@ impl eframe::App for RaycastApp {
                                         last_section = item.section;
                                     }
                                     let is_selected = idx == self.selected_index;
-                                    let is_app = matches!(item.kind, ResultKind::App { .. });
                                     let icon = match &item.kind {
                                         ResultKind::App { path } => self
                                             .icons
@@ -1134,7 +1148,7 @@ impl eframe::App for RaycastApp {
                                     } else {
                                         None
                                     };
-                                    let (clicked, hide_clicked) = render_result_row(
+                                    let (clicked, _) = render_result_row(
                                         ui,
                                         &palette,
                                         icon,
@@ -1144,16 +1158,16 @@ impl eframe::App for RaycastApp {
                                         is_selected,
                                         is_selected && scroll_now,
                                         quick_num,
-                                        is_app,
-                                        "Hide",
+                                        false,
+                                        "",
                                     );
-                                    if hide_clicked {
-                                        if let ResultKind::App { path } = &item.kind {
-                                            self.hide_app_entry(path, &item.title);
-                                        }
-                                    } else if clicked {
-                                        self.execute_search_result(item.clone(), &ctx);
+                                    if clicked {
+                                        clicked_item = Some(item.clone());
                                     }
+                                }
+                                if let Some(item) = clicked_item {
+                                    self.execute_search_result(item, &ctx);
+                                    self.results_dirty = true;
                                 }
                             }
                         }
@@ -1276,6 +1290,7 @@ impl eframe::App for RaycastApp {
                                     );
                                     if clicked {
                                         self.store.unhide_app(&app.path);
+                                        self.results_dirty = true;
                                         self.set_toast(format!("Restored \"{}\"", app.name));
                                     }
                                 }
