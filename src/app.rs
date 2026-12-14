@@ -4,7 +4,10 @@ use crate::clipboard::{ClipboardEntry, ClipboardHistory};
 use crate::commands::{open_settings_uri, BUILTIN_COMMANDS};
 use crate::hotkey::{paste_ctrl_v, start_hotkey_listener, HotkeyEvent};
 use crate::icons::{windows_settings_icon_path, IconCache};
-use crate::indexer::{discover_apps, launch_or_focus_app, snapshot_running_apps, AppEntry, RunningApps};
+use crate::indexer::{
+    discover_apps, launch_path, load_cached_apps, snapshot_running_apps, try_focus_running_app,
+    AppEntry, LaunchTarget, RunningApps,
+};
 use crate::store::{score_with_usage, score_with_usage_and_running, AppStore};
 use crate::updater::{
     check_latest_release, download_and_launch_installer, ReleaseInfo, UpdateStatus, CURRENT_VERSION,
@@ -49,9 +52,16 @@ enum KeyboardAction {
 
 #[derive(Debug, Clone)]
 enum ResultKind {
-    Calculator { result: String },
-    Builtin { id: &'static str },
-    App { path: PathBuf },
+    Calculator {
+        result: String,
+    },
+    Builtin {
+        id: &'static str,
+    },
+    App {
+        path: PathBuf,
+        target: Option<LaunchTarget>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -189,7 +199,7 @@ impl RaycastApp {
         center_win32_window(hwnd);
         force_foreground_win32(hwnd);
         cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        let initial_apps = discover_apps();
+        let initial_apps = load_cached_apps();
         let shared_apps = Arc::new(Mutex::new(initial_apps.clone()));
         let apps_updated = Arc::new(AtomicBool::new(false));
         let (refresh_tx, refresh_rx) = mpsc::channel::<()>();
@@ -199,7 +209,7 @@ impl RaycastApp {
             let updated_clone = Arc::clone(&apps_updated);
             let ctx_refresh = cc.egui_ctx.clone();
             std::thread::spawn(move || {
-                let mut last_scan = Instant::now();
+                let mut last_scan = Instant::now() - Duration::from_secs(10);
                 loop {
                     let signaled = refresh_rx.recv_timeout(Duration::from_secs(30)).is_ok();
                     if signaled && last_scan.elapsed() < Duration::from_secs(3) {
@@ -216,8 +226,9 @@ impl RaycastApp {
                 }
             });
         }
+        let _ = refresh_tx.send(());
 
-        let initial_running = snapshot_running_apps();
+        let initial_running = RunningApps::default();
         let shared_running_apps = Arc::new(Mutex::new(initial_running.clone()));
         let running_apps_updated = Arc::new(AtomicBool::new(false));
         let (running_tx, running_rx) = mpsc::channel::<()>();
@@ -245,6 +256,7 @@ impl RaycastApp {
                 }
             });
         }
+        let _ = running_tx.send(());
 
         let focus_requested = Arc::new(AtomicBool::new(true));
         let open_clipboard_requested = Arc::new(AtomicBool::new(false));
@@ -301,6 +313,15 @@ impl RaycastApp {
         let update_status = Arc::new(Mutex::new(UpdateStatus::Idle));
         let pending_toast = Arc::new(Mutex::new(None));
 
+        let mut icons = IconCache::new(cc.egui_ctx.clone());
+        icons.prewarm(
+            initial_apps
+                .iter()
+                .take(24)
+                .map(|a| a.path.clone())
+                .chain(builtin_icon_paths.values().cloned()),
+        );
+
         let app = Self {
             query: String::new(),
             mode: Mode::Search,
@@ -315,7 +336,7 @@ impl RaycastApp {
             running_apps_updated,
             refresh_tx,
             store,
-            icons: IconCache::new(),
+            icons,
             builtin_icon_paths,
             clipboard_textures: HashMap::new(),
             row_height_estimate: 48.0,
@@ -473,6 +494,11 @@ impl RaycastApp {
 
     fn build_search_results(&self) -> Vec<SearchResult> {
         let q = self.query.trim();
+        let q_compact: String = q
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
         let mut results = Vec::new();
 
         if let Some(calc_result) = evaluate_if_math(q) {
@@ -492,12 +518,11 @@ impl RaycastApp {
             if self.store.is_hidden(&app.path) {
                 continue;
             }
-            let key = AppStore::key_for_path(&app.path);
-            let (total_usage, query_usage) = self.store.usage_for_key(&key, q);
+            let (total_usage, query_usage) = self.store.usage_for_key(&app.store_key, q);
             let base_score = if q.is_empty() {
                 Some(0)
             } else {
-                fuzzy_match_with_acronym(&self.matcher, &app.name, q)
+                fuzzy_match_precomputed(&self.matcher, &app.name, &app.acronym_lower, q, &q_compact)
             };
             if let Some(base) = base_score {
                 let is_running = self.running_apps.is_app_running(app);
@@ -522,12 +547,13 @@ impl RaycastApp {
                 };
                 results.push(SearchResult {
                     title: app.name.clone(),
-                    subtitle: app.path.display().to_string(),
+                    subtitle: app.subtitle.clone(),
                     badge,
                     section,
                     score,
                     kind: ResultKind::App {
                         path: app.path.clone(),
+                        target: app.target.clone(),
                     },
                 });
             }
@@ -615,9 +641,12 @@ impl RaycastApp {
         }
 
         results.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            b.score.cmp(&a.score).then_with(|| {
+                a.title
+                    .bytes()
+                    .map(|c| c.to_ascii_lowercase())
+                    .cmp(b.title.bytes().map(|c| c.to_ascii_lowercase()))
+            })
         });
         if !q.is_empty() {
             results.truncate(40);
@@ -736,13 +765,23 @@ impl RaycastApp {
                     }
                 }
             }
-            ResultKind::App { path } => {
-                if let Err(e) = launch_or_focus_app(&path) {
-                    self.set_toast(e);
-                } else {
-                    let key = AppStore::key_for_path(&path);
-                    self.store.record_selection(&key, &self.query);
-                    self.hide_window(ctx);
+            ResultKind::App { path, target } => {
+                let key = AppStore::key_for_path(&path);
+                let query_snapshot = self.query.clone();
+                let focused = try_focus_running_app(target.as_ref(), &path);
+                self.hide_window(ctx);
+                self.store.record_selection(&key, &query_snapshot);
+                if !focused {
+                    let toast_arc = Arc::clone(&self.pending_toast);
+                    let ctx_clone = ctx.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = launch_path(&path) {
+                            if let Ok(mut t) = toast_arc.lock() {
+                                *t = Some(e);
+                            }
+                            ctx_clone.request_repaint();
+                        }
+                    });
                 }
             }
         }
@@ -834,11 +873,15 @@ impl eframe::App for RaycastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        self.icons.poll_loaded(&ctx);
+
         if self.apps_updated.swap(false, Ordering::SeqCst) {
             if let Ok(mut guard) = self.shared_apps.lock() {
                 std::mem::swap(&mut self.apps, &mut *guard);
                 self.results_dirty = true;
             }
+            self.icons
+                .prewarm(self.apps.iter().take(24).map(|a| a.path.clone()));
         }
         if self.running_apps_updated.swap(false, Ordering::SeqCst) {
             if let Ok(guard) = self.shared_running_apps.lock() {
@@ -866,7 +909,9 @@ impl eframe::App for RaycastApp {
         }
 
         if just_opened {
-            ensure_visible_and_focused_win32(self.hwnd);
+            if !is_win32_foreground(self.hwnd) {
+                ensure_visible_and_focused_win32(self.hwnd);
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
@@ -963,7 +1008,7 @@ impl eframe::App for RaycastApp {
                 Mode::Search => {
                     if let Some(SearchResult {
                         title,
-                        kind: ResultKind::App { path },
+                        kind: ResultKind::App { path, .. },
                         ..
                     }) = self.cached_search_results.get(self.selected_index).cloned()
                     {
@@ -1149,8 +1194,6 @@ impl eframe::App for RaycastApp {
                                 let mut last_section = "";
                                 let mut clicked_item: Option<SearchResult> = None;
                                 let mut hide_item: Option<(PathBuf, String)> = None;
-                                let mut new_icon_loads = 0usize;
-                                let mut deferred_icons = false;
                                 let row_w = ui.available_width();
                                 let cull_rect = ui.clip_rect().expand(120.0);
 
@@ -1184,23 +1227,15 @@ impl eframe::App for RaycastApp {
 
                                     let is_app = matches!(item.kind, ResultKind::App { .. });
                                     let icon = match &item.kind {
-                                        ResultKind::App { path } => {
-                                            let cached = self.icons.is_cached(path);
-                                            let tex = if cached || new_icon_loads < 6 {
-                                                if !cached {
-                                                    new_icon_loads += 1;
-                                                }
-                                                self.icons.get_or_load(&ctx, path)
-                                            } else {
-                                                deferred_icons = true;
-                                                None
-                                            };
-                                            tex.map(RowIcon::Texture).unwrap_or(RowIcon::Glyph {
+                                        ResultKind::App { path, .. } => self
+                                            .icons
+                                            .get_or_load(&ctx, path)
+                                            .map(RowIcon::Texture)
+                                            .unwrap_or(RowIcon::Glyph {
                                                 text: "A",
                                                 bg: palette.pill_neutral_bg,
                                                 fg: palette.pill_neutral_fg,
-                                            })
-                                        }
+                                            }),
                                         ResultKind::Calculator { .. } => RowIcon::Glyph {
                                             text: "=",
                                             bg: palette.pill_yellow_bg,
@@ -1237,25 +1272,16 @@ impl eframe::App for RaycastApp {
                                                 bg: palette.pill_blue_bg,
                                                 fg: palette.pill_blue_fg,
                                             },
-                                            _ => {
-                                                let tex = self.builtin_icon_paths.get(id).and_then(|p| {
-                                                    let cached = self.icons.is_cached(p);
-                                                    if cached || new_icon_loads < 6 {
-                                                        if !cached {
-                                                            new_icon_loads += 1;
-                                                        }
-                                                        self.icons.get_or_load(&ctx, p)
-                                                    } else {
-                                                        deferred_icons = true;
-                                                        None
-                                                    }
-                                                });
-                                                tex.map(RowIcon::Texture).unwrap_or(RowIcon::Glyph {
+                                            _ => self
+                                                .builtin_icon_paths
+                                                .get(id)
+                                                .and_then(|p| self.icons.get_or_load(&ctx, p))
+                                                .map(RowIcon::Texture)
+                                                .unwrap_or(RowIcon::Glyph {
                                                     text: "S",
                                                     bg: Color32::from_rgb(232, 240, 254),
                                                     fg: Color32::from_rgb(26, 115, 232),
-                                                })
-                                            }
+                                                }),
                                         },
                                     };
                                     let quick_num = if ctrl_held && idx < 9 {
@@ -1280,15 +1306,12 @@ impl eframe::App for RaycastApp {
                                         self.row_height_estimate = row_h;
                                     }
                                     if hide_clicked {
-                                        if let ResultKind::App { path } = &item.kind {
+                                        if let ResultKind::App { path, .. } = &item.kind {
                                             hide_item = Some((path.clone(), item.title.clone()));
                                         }
                                     } else if clicked {
                                         clicked_item = Some(item.clone());
                                     }
-                                }
-                                if deferred_icons {
-                                    ctx.request_repaint();
                                 }
                                 if let Some((path, title)) = hide_item {
                                     self.hide_app_entry(&path, &title);
@@ -1818,26 +1841,22 @@ fn render_result_row(
     (interactive.clicked(), action_clicked, response.rect.height())
 }
 
-/// Matches `query` against `title` using `SkimMatcherV2`, plus an acronym bonus
-/// so queries like `"poe 2"` or `"poe2"` match `"Path of Exile 2"` strongly.
-fn fuzzy_match_with_acronym(matcher: &SkimMatcherV2, title: &str, query: &str) -> Option<i64> {
+/// Matches `query` against `title` using pre-computed lowercase `acronym_lower` and `q_compact`
+/// with zero heap allocations on the search hot path.
+fn fuzzy_match_precomputed(
+    matcher: &SkimMatcherV2,
+    title: &str,
+    acronym_lower: &str,
+    query: &str,
+    q_compact: &str,
+) -> Option<i64> {
     let direct = matcher.fuzzy_match(title, query);
-    let acronym: String = title
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .filter_map(|w| w.chars().next())
-        .collect();
-    let q_compact: String = query
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect::<String>()
-        .to_ascii_lowercase();
-
-    let acronym_score = if !q_compact.is_empty() && acronym.to_ascii_lowercase().starts_with(&q_compact)
-    {
+    let acronym_score = if !q_compact.is_empty() && acronym_lower.starts_with(q_compact) {
         Some(120 + (q_compact.len() as i64 * 20))
+    } else if !q_compact.is_empty() {
+        matcher.fuzzy_match(acronym_lower, q_compact)
     } else {
-        matcher.fuzzy_match(&acronym, &q_compact)
+        None
     };
 
     match (direct, acronym_score) {
@@ -1846,6 +1865,24 @@ fn fuzzy_match_with_acronym(matcher: &SkimMatcherV2, title: &str, query: &str) -
         (None, Some(b)) => Some(b),
         (None, None) => None,
     }
+}
+
+/// Matches `query` against `title` using `SkimMatcherV2`, plus an acronym bonus
+/// so queries like `"poe 2"` or `"poe2"` match `"Path of Exile 2"` strongly.
+#[allow(dead_code)]
+fn fuzzy_match_with_acronym(matcher: &SkimMatcherV2, title: &str, query: &str) -> Option<i64> {
+    let acronym_lower: String = title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .filter_map(|w| w.chars().next())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    let q_compact: String = query
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    fuzzy_match_precomputed(matcher, title, &acronym_lower, query, &q_compact)
 }
 
 fn configure_theme_style(ctx: &egui::Context, dark: bool) {

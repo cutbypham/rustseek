@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppStore {
     pub usage_counts: HashMap<String, u32>,
     #[serde(default)]
@@ -42,6 +42,21 @@ impl AppStore {
         }
     }
 
+    pub fn save_async(&self) {
+        let Some(path) = Self::state_path() else {
+            return;
+        };
+        let Ok(json) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, json);
+        });
+    }
+
     pub fn key_for_path(path: &std::path::Path) -> String {
         path.to_string_lossy().to_ascii_lowercase()
     }
@@ -75,7 +90,7 @@ impl AppStore {
             let qk = Self::query_item_key(q, item_key);
             *self.query_usage.entry(qk).or_insert(0) += 1;
         }
-        self.save();
+        self.save_async();
     }
 
     pub fn is_hidden(&self, path: &std::path::Path) -> bool {

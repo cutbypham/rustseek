@@ -1,36 +1,86 @@
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 pub struct IconCache {
     textures: HashMap<PathBuf, Option<TextureHandle>>,
+    pending: HashSet<PathBuf>,
+    req_tx: mpsc::Sender<PathBuf>,
+    res_rx: mpsc::Receiver<(PathBuf, Option<ColorImage>)>,
 }
 
 impl IconCache {
-    pub fn new() -> Self {
+    pub fn new(ctx: egui::Context) -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<PathBuf>();
+        let (res_tx, res_rx) = mpsc::channel::<(PathBuf, Option<ColorImage>)>();
+
+        std::thread::spawn(move || {
+            #[cfg(target_os = "windows")]
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                );
+            }
+
+            while let Ok(first) = req_rx.recv() {
+                let mut batch = Vec::with_capacity(8);
+                batch.push(first);
+                while batch.len() < 8 {
+                    match req_rx.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
+                    }
+                }
+                for path in batch {
+                    let img = extract_icon_image(&path);
+                    if res_tx.send((path, img)).is_err() {
+                        return;
+                    }
+                }
+                ctx.request_repaint();
+            }
+        });
+
         Self {
             textures: HashMap::new(),
+            pending: HashSet::new(),
+            req_tx,
+            res_rx,
         }
     }
 
-    pub fn is_cached(&self, path: &Path) -> bool {
-        self.textures.contains_key(path)
+    pub fn poll_loaded(&mut self, ctx: &egui::Context) {
+        while let Ok((path, opt_img)) = self.res_rx.try_recv() {
+            self.pending.remove(&path);
+            let handle = opt_img.map(|img| {
+                ctx.load_texture(
+                    format!("icon:{}", path.display()),
+                    img,
+                    TextureOptions::LINEAR,
+                )
+            });
+            self.textures.insert(path, handle);
+        }
     }
 
-    pub fn get_or_load(&mut self, ctx: &egui::Context, path: &Path) -> Option<TextureHandle> {
+    pub fn get_or_load(&mut self, _ctx: &egui::Context, path: &Path) -> Option<TextureHandle> {
         if let Some(cached) = self.textures.get(path) {
             return cached.clone();
         }
+        if self.pending.insert(path.to_path_buf()) {
+            let _ = self.req_tx.send(path.to_path_buf());
+        }
+        None
+    }
 
-        let handle = extract_icon_image(path).map(|img| {
-            ctx.load_texture(
-                format!("icon:{}", path.display()),
-                img,
-                TextureOptions::LINEAR,
-            )
-        });
-        self.textures.insert(path.to_path_buf(), handle.clone());
-        handle
+    pub fn prewarm(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for p in paths {
+            if !self.textures.contains_key(&p) && self.pending.insert(p.clone()) {
+                let _ = self.req_tx.send(p);
+            }
+        }
     }
 }
 
@@ -59,6 +109,14 @@ fn extract_icon_image(path: &Path) -> Option<ColorImage> {
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    const APPS_FOLDER_PREFIX: &str = r"shell:AppsFolder\";
+    let raw = path.to_string_lossy();
+    if raw.len() > APPS_FOLDER_PREFIX.len()
+        && raw[..APPS_FOLDER_PREFIX.len()].eq_ignore_ascii_case(APPS_FOLDER_PREFIX)
+    {
+        return extract_via_apps_folder(&raw[APPS_FOLDER_PREFIX.len()..]);
     }
 
     let is_lnk = path
@@ -145,27 +203,60 @@ fn extract_from_icon_location(icon_path: &str, icon_index: i32) -> Option<ColorI
 }
 
 #[cfg(target_os = "windows")]
-fn extract_via_shell_image_factory(path: &Path) -> Option<ColorImage> {
-    use std::os::windows::ffi::OsStrExt;
+unsafe fn factory_to_color_image(
+    factory: &windows::Win32::UI::Shell::IShellItemImageFactory,
+) -> Option<ColorImage> {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ};
-    use windows::Win32::UI::Shell::{
-        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
-    };
+    use windows::Win32::UI::Shell::{SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY};
 
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     unsafe {
-        let factory: IShellItemImageFactory =
-            SHCreateItemFromParsingName(windows::core::PCWSTR(wide.as_ptr()), None).ok()?;
         let hbm = factory
             .GetImage(
                 SIZE { cx: 48, cy: 48 },
                 SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
             )
+            .or_else(|_| factory.GetImage(SIZE { cx: 48, cy: 48 }, SIIGBF_BIGGERSIZEOK))
             .ok()?;
         let img = hbitmap_to_color_image(hbm.0 as windows_sys::Win32::Graphics::Gdi::HBITMAP);
         let _ = DeleteObject(HGDIOBJ(hbm.0));
         img
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn extract_via_apps_folder(app_id: &str) -> Option<ColorImage> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_AppsFolder, IShellItemImageFactory, KNOWN_FOLDER_FLAG,
+        SHCreateItemInKnownFolder,
+    };
+
+    let wide_id: Vec<u16> = std::ffi::OsStr::new(app_id)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        let factory: IShellItemImageFactory = SHCreateItemInKnownFolder(
+            &FOLDERID_AppsFolder,
+            KNOWN_FOLDER_FLAG(0),
+            windows::core::PCWSTR(wide_id.as_ptr()),
+        )
+        .ok()?;
+        factory_to_color_image(&factory)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn extract_via_shell_image_factory(path: &Path) -> Option<ColorImage> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(windows::core::PCWSTR(wide.as_ptr()), None).ok()?;
+        factory_to_color_image(&factory)
     }
 }
 
