@@ -90,6 +90,14 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         cpl_file: None,
     },
     BuiltinCommand {
+        id: "display_off",
+        title: "Turn Off Display",
+        subtitle: "Turn off the monitor immediately (move the mouse or press a key to wake)",
+        badge: "Power",
+        settings_uri: None,
+        cpl_file: None,
+    },
+    BuiltinCommand {
         id: "settings_sound",
         title: "Sound Settings",
         subtitle: "Windows Settings · Audio output & input devices",
@@ -210,6 +218,29 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         cpl_file: Some("intl.cpl"),
     },
 ];
+
+pub fn turn_off_display() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, HWND_BROADCAST, SC_MONITORPOWER, WM_SYSCOMMAND,
+        };
+
+        unsafe {
+            SendMessageW(
+                HWND_BROADCAST,
+                WM_SYSCOMMAND,
+                SC_MONITORPOWER as usize,
+                2,
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Turning off the display is only supported on Windows".to_string())
+    }
+}
 
 pub fn open_settings_uri(uri: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]

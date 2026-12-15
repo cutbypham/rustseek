@@ -1,7 +1,7 @@
 use crate::autostart;
 use crate::calculator::evaluate_if_math;
 use crate::clipboard::{ClipboardEntry, ClipboardHistory};
-use crate::commands::{open_settings_uri, BUILTIN_COMMANDS};
+use crate::commands::{open_settings_uri, turn_off_display, BUILTIN_COMMANDS};
 use crate::hotkey::{paste_ctrl_v, start_hotkey_listener, HotkeyEvent};
 use crate::icons::{windows_settings_icon_path, IconCache};
 use crate::indexer::{
@@ -751,6 +751,12 @@ impl RaycastApp {
                     }
                     "check_updates" => {
                         self.trigger_update_action(ctx);
+                    }
+                    "display_off" => {
+                        self.hide_window(ctx);
+                        if let Err(e) = turn_off_display() {
+                            self.set_toast(e);
+                        }
                     }
                     other => {
                         if let Some(cmd) = BUILTIN_COMMANDS.iter().find(|c| c.id == other) {
