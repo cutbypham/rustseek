@@ -179,6 +179,7 @@ pub struct RaycastApp {
     hwnd: Option<isize>,
     hotkey_label: &'static str,
     focus_requested: Arc<AtomicBool>,
+    reset_search_requested: Arc<AtomicBool>,
     open_clipboard_requested: Arc<AtomicBool>,
     focus_search: bool,
     scroll_to_selection: bool,
@@ -259,15 +260,20 @@ impl RaycastApp {
         let _ = running_tx.send(());
 
         let focus_requested = Arc::new(AtomicBool::new(true));
+        let reset_search_requested = Arc::new(AtomicBool::new(false));
         let open_clipboard_requested = Arc::new(AtomicBool::new(false));
 
         let ctx_clone = cc.egui_ctx.clone();
         let focus_clone = Arc::clone(&focus_requested);
+        let reset_search_clone = Arc::clone(&reset_search_requested);
         let clip_clone = Arc::clone(&open_clipboard_requested);
         let running_on_open = running_tx.clone();
         start_hotkey_listener(move |ev| match ev {
             HotkeyEvent::ToggleLauncher => {
                 let _ = running_on_open.send(());
+                if !is_win32_visible(hwnd) {
+                    reset_search_clone.store(true, Ordering::SeqCst);
+                }
                 toggle_win32_window(hwnd, &ctx_clone, &focus_clone);
             }
             HotkeyEvent::OpenClipboard => {
@@ -345,6 +351,7 @@ impl RaycastApp {
             hwnd,
             hotkey_label,
             focus_requested,
+            reset_search_requested,
             open_clipboard_requested,
             focus_search: true,
             scroll_to_selection: false,
@@ -907,6 +914,12 @@ impl eframe::App for RaycastApp {
             self.last_shown = Instant::now();
             just_opened = true;
         } else if self.focus_requested.swap(false, Ordering::SeqCst) {
+            if self.reset_search_requested.swap(false, Ordering::SeqCst) {
+                self.mode = Mode::Search;
+                self.query.clear();
+                self.selected_index = 0;
+                self.results_dirty = true;
+            }
             self.focus_search = true;
             self.selected_index = 0;
             self.scroll_to_selection = true;

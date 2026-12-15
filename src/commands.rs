@@ -223,15 +223,19 @@ pub fn turn_off_display() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SendMessageW, HWND_BROADCAST, SC_MONITORPOWER, WM_SYSCOMMAND,
+            SendMessageTimeoutW, HWND_BROADCAST, SC_MONITORPOWER, SMTO_ABORTIFHUNG,
+            WM_SYSCOMMAND,
         };
 
         unsafe {
-            SendMessageW(
+            SendMessageTimeoutW(
                 HWND_BROADCAST,
                 WM_SYSCOMMAND,
                 SC_MONITORPOWER as usize,
                 2,
+                SMTO_ABORTIFHUNG,
+                1_000,
+                std::ptr::null_mut(),
             );
         }
         Ok(())
