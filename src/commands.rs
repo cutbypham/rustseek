@@ -98,6 +98,30 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         cpl_file: None,
     },
     BuiltinCommand {
+        id: "power_shutdown",
+        title: "Shut Down",
+        subtitle: "Shut down the PC in 10 seconds (use Cancel Shutdown to abort)",
+        badge: "Power",
+        settings_uri: None,
+        cpl_file: None,
+    },
+    BuiltinCommand {
+        id: "power_restart",
+        title: "Restart",
+        subtitle: "Restart the PC in 10 seconds (use Cancel Shutdown to abort)",
+        badge: "Power",
+        settings_uri: None,
+        cpl_file: None,
+    },
+    BuiltinCommand {
+        id: "power_cancel",
+        title: "Cancel Shutdown / Restart",
+        subtitle: "Abort a pending shutdown or restart",
+        badge: "Power",
+        settings_uri: None,
+        cpl_file: None,
+    },
+    BuiltinCommand {
         id: "settings_sound",
         title: "Sound Settings",
         subtitle: "Windows Settings · Audio output & input devices",
@@ -243,6 +267,31 @@ pub fn turn_off_display() -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
         Err("Turning off the display is only supported on Windows".to_string())
+    }
+}
+
+/// Runs `shutdown.exe` with the given flag: `/s` (shut down), `/r` (restart) or `/a` (abort).
+/// Shut down / restart use a 10 second delay so an accidental Enter can be cancelled.
+pub fn power_action(flag: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let mut cmd = std::process::Command::new("shutdown");
+        cmd.arg(flag);
+        if flag != "/a" {
+            cmd.args(["/t", "10"]);
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to run shutdown {flag}: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = flag;
+        Err("Power commands are only supported on Windows".to_string())
     }
 }
 

@@ -1,7 +1,7 @@
 use crate::autostart;
 use crate::calculator::evaluate_if_math;
 use crate::clipboard::{ClipboardEntry, ClipboardHistory};
-use crate::commands::{open_settings_uri, turn_off_display, BUILTIN_COMMANDS};
+use crate::commands::{open_settings_uri, power_action, turn_off_display, BUILTIN_COMMANDS};
 use crate::hotkey::{paste_ctrl_v, start_hotkey_listener, HotkeyEvent};
 use crate::icons::{windows_settings_icon_path, IconCache};
 use crate::indexer::{
@@ -571,14 +571,27 @@ impl RaycastApp {
         for cmd in BUILTIN_COMMANDS {
             let key = AppStore::key_for_builtin(cmd.id);
             let (total_usage, query_usage) = self.store.usage_for_key(&key, q);
+            // Title matches rank normally. Subtitle-only matches must be a real substring
+            // (not a loose fuzzy subsequence), get no usage boost, and rank below title matches.
+            let title_score = if q.is_empty() {
+                None
+            } else {
+                fuzzy_match_with_acronym(&self.matcher, cmd.title, q)
+            };
+            let subtitle_only = q.is_empty()
+                || (title_score.is_none()
+                    && cmd
+                        .subtitle
+                        .to_lowercase()
+                        .contains(&q.to_lowercase()));
             let base_score = if q.is_empty() {
                 Some(0)
+            } else if title_score.is_some() {
+                title_score
+            } else if subtitle_only {
+                Some(1)
             } else {
-                fuzzy_match_with_acronym(&self.matcher, cmd.title, q).or_else(|| {
-                    self.matcher
-                        .fuzzy_match(cmd.subtitle, q)
-                        .map(|s| s / 2)
-                })
+                None
             };
             if let Some(base) = base_score {
                 let (section, score) = if q.is_empty() {
@@ -587,6 +600,8 @@ impl RaycastApp {
                     } else {
                         ("A–Z", 0)
                     }
+                } else if title_score.is_none() {
+                    ("", base)
                 } else {
                     ("", score_with_usage(base, total_usage, query_usage))
                 };
@@ -765,6 +780,17 @@ impl RaycastApp {
                         self.hide_window(ctx);
                         if let Err(e) = turn_off_display() {
                             self.set_toast(e);
+                        }
+                    }
+                    "power_shutdown" | "power_restart" | "power_cancel" => {
+                        let (flag, msg) = match id {
+                            "power_shutdown" => ("/s", "Shutting down in 10s - run Cancel Shutdown to abort"),
+                            "power_restart" => ("/r", "Restarting in 10s - run Cancel Shutdown to abort"),
+                            _ => ("/a", "Cancelled pending shutdown / restart"),
+                        };
+                        match power_action(flag) {
+                            Ok(()) => self.set_toast(msg),
+                            Err(e) => self.set_toast(e),
                         }
                     }
                     other => {
