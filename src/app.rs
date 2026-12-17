@@ -36,6 +36,7 @@ const APP_SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl + H", "Switch between Search and Clipboard"),
     ("Ctrl + Shift + H", "Hide app in Search / Restore in Hidden Apps"),
     ("Up / Down", "Move selection (also Ctrl+P / Ctrl+N)"),
+    ("Alt + J / K", "Move selection up / down"),
     ("Ctrl + 1..9", "Quick-select and run item 1–9"),
     ("Enter", "Open app, copy result, or toggle setting"),
     ("Esc", "Hide launcher (or Back from sub-views)"),
@@ -830,9 +831,11 @@ impl RaycastApp {
 
             if item_count > 0 {
                 let down = i.key_pressed(Key::ArrowDown)
-                    || (i.modifiers.ctrl && i.key_pressed(Key::N));
+                    || (i.modifiers.ctrl && i.key_pressed(Key::N))
+                    || (i.modifiers.alt && i.key_pressed(Key::K));
                 let up = i.key_pressed(Key::ArrowUp)
-                    || (i.modifiers.ctrl && i.key_pressed(Key::P));
+                    || (i.modifiers.ctrl && i.key_pressed(Key::P))
+                    || (i.modifiers.alt && i.key_pressed(Key::J));
 
                 if down {
                     self.selected_index = (self.selected_index + 1) % item_count;
