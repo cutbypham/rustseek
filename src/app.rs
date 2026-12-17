@@ -485,6 +485,7 @@ impl RaycastApp {
         self.mode = Mode::Search;
         self.selected_index = 0;
         self.scroll_to_selection = true;
+        self.clipboard_textures.clear();
         self.results_dirty = true;
         #[cfg(target_os = "windows")]
         if let Some(h) = self.hwnd {
@@ -688,20 +689,20 @@ impl RaycastApp {
         ctx: &egui::Context,
         width: usize,
         height: usize,
-        bytes: &[u8],
         fingerprint: u64,
-    ) -> TextureHandle {
-        self.clipboard_textures
-            .entry(fingerprint)
-            .or_insert_with(|| {
-                let img = egui::ColorImage::from_rgba_unmultiplied([width, height], bytes);
-                ctx.load_texture(
-                    format!("cb_img:{fingerprint}"),
-                    img,
-                    egui::TextureOptions::LINEAR,
-                )
-            })
-            .clone()
+    ) -> Option<TextureHandle> {
+        if let Some(texture) = self.clipboard_textures.get(&fingerprint) {
+            return Some(texture.clone());
+        }
+        let bytes = ClipboardHistory::load_image_bytes(width, height, fingerprint)?;
+        let img = egui::ColorImage::from_rgba_unmultiplied([width, height], &bytes);
+        let texture = ctx.load_texture(
+            format!("cb_img:{fingerprint}"),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        self.clipboard_textures.insert(fingerprint, texture.clone());
+        Some(texture)
     }
 
     fn build_hidden_results(&self) -> Vec<AppEntry> {
@@ -1014,6 +1015,9 @@ impl eframe::App for RaycastApp {
                 }
             }
             KeyboardAction::ToggleClipboard => {
+                if self.mode == Mode::Clipboard {
+                    self.clipboard_textures.clear();
+                }
                 self.mode = match self.mode {
                     Mode::Clipboard => Mode::Search,
                     _ => Mode::Clipboard,
@@ -1178,13 +1182,10 @@ impl eframe::App for RaycastApp {
                         Some(ClipboardEntry::Image {
                             width,
                             height,
-                            bytes,
                             fingerprint,
-                        }) => Some((
-                            *width,
-                            *height,
-                            self.clipboard_image_texture(&ctx, *width, *height, bytes, *fingerprint),
-                        )),
+                        }) => self
+                            .clipboard_image_texture(&ctx, *width, *height, *fingerprint)
+                            .map(|texture| (*width, *height, texture)),
                         _ => None,
                     }
                 } else {
@@ -1376,21 +1377,26 @@ impl eframe::App for RaycastApp {
                                         ClipboardEntry::Image {
                                             width,
                                             height,
-                                            bytes,
                                             fingerprint,
                                         } => {
-                                            let tex = self.clipboard_image_texture(
-                                                &ctx,
-                                                *width,
-                                                *height,
-                                                bytes,
-                                                *fingerprint,
-                                            );
-                                            (
-                                                RowIcon::Texture(tex),
-                                                format!("Image ({width} x {height})"),
-                                                "Copied image".to_string(),
-                                            )
+                                            match self.clipboard_image_texture(
+                                                &ctx, *width, *height, *fingerprint,
+                                            ) {
+                                                Some(tex) => (
+                                                    RowIcon::Texture(tex),
+                                                    format!("Image ({width} x {height})"),
+                                                    "Copied image".to_string(),
+                                                ),
+                                                None => (
+                                                    RowIcon::Glyph {
+                                                        text: "IMG",
+                                                        bg: Color32::from_rgb(230, 244, 234),
+                                                        fg: Color32::from_rgb(19, 115, 51),
+                                                    },
+                                                    format!("Image ({width} x {height})"),
+                                                    "Image unavailable".to_string(),
+                                                ),
+                                            }
                                         }
                                     };
                                     let quick_num = if ctrl_held && idx < 9 {

@@ -40,7 +40,7 @@ pub fn paste_ctrl_v() {
 #[cfg(target_os = "windows")]
 mod win32_hook {
     use super::HotkeyEvent;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
     use std::sync::mpsc::Sender;
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -57,38 +57,42 @@ mod win32_hook {
     static HOOK_TX: OnceLock<Sender<HotkeyEvent>> = OnceLock::new();
     static WIN_DOWN: AtomicBool = AtomicBool::new(false);
     static OTHER_KEY_PRESSED: AtomicBool = AtomicBool::new(false);
-
-    const MASK_KEY: u16 = 0xE8; // Unassigned VK used to suppress Start Menu on bare Win release.
+    static WIN_KEY: AtomicU16 = AtomicU16::new(VK_LWIN);
     const INJECTED_TAG: usize = 0x5241_5943;
+    const MENU_MASK_KEY: u16 = 0xFF;
 
-    unsafe fn send_menu_mask_key() {
+    unsafe fn send_menu_mask_key_up() {
         unsafe {
-            let inputs = [
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: MASK_KEY,
-                            wScan: 0,
-                            dwFlags: 0,
-                            time: 0,
-                            dwExtraInfo: INJECTED_TAG,
-                        },
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: MENU_MASK_KEY,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: INJECTED_TAG,
                     },
                 },
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: MASK_KEY,
-                            wScan: 0,
-                            dwFlags: KEYEVENTF_KEYUP,
-                            time: 0,
-                            dwExtraInfo: INJECTED_TAG,
-                        },
+            };
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    unsafe fn send_win_and_key_down(win_vk: u16, key_vk: u16) {
+        unsafe {
+            let inputs = [win_vk, key_vk].map(|vk| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: INJECTED_TAG,
                     },
                 },
-            ];
+            });
             SendInput(
                 inputs.len() as u32,
                 inputs.as_ptr(),
@@ -130,18 +134,24 @@ mod win32_hook {
                 if is_win {
                     if is_down {
                         if !WIN_DOWN.swap(true, Ordering::SeqCst) {
+                            WIN_KEY.store(vk, Ordering::SeqCst);
                             OTHER_KEY_PRESSED.store(false, Ordering::SeqCst);
+                            send_menu_mask_key_up();
                         }
+                        return 1;
                     } else if is_up && WIN_DOWN.swap(false, Ordering::SeqCst) {
                         if !OTHER_KEY_PRESSED.load(Ordering::SeqCst) {
-                            send_menu_mask_key();
                             if let Some(tx) = HOOK_TX.get() {
                                 let _ = tx.send(HotkeyEvent::ToggleLauncher);
                             }
+                            return 1;
                         }
                     }
                 } else if is_down && WIN_DOWN.load(Ordering::SeqCst) {
-                    OTHER_KEY_PRESSED.store(true, Ordering::SeqCst);
+                    if !OTHER_KEY_PRESSED.swap(true, Ordering::SeqCst) {
+                        send_win_and_key_down(WIN_KEY.load(Ordering::SeqCst), vk);
+                        return 1;
+                    }
                 }
             }
             CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)

@@ -13,7 +13,6 @@ pub enum ClipboardEntry {
     Image {
         width: usize,
         height: usize,
-        bytes: Vec<u8>, // RGBA8
         fingerprint: u64,
     },
 }
@@ -95,17 +94,16 @@ impl ClipboardHistory {
                     height,
                     fingerprint,
                 } => {
-                    if let Some(img_path) = Self::image_file_path(fingerprint) {
-                        if let Ok(bytes) = std::fs::read(img_path) {
-                            if bytes.len() == width.saturating_mul(height).saturating_mul(4) {
-                                self.items.push_back(ClipboardEntry::Image {
-                                    width,
-                                    height,
-                                    bytes,
-                                    fingerprint,
-                                });
-                            }
-                        }
+                    let expected = width.saturating_mul(height).saturating_mul(4) as u64;
+                    if Self::image_file_path(fingerprint)
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .is_some_and(|m| m.len() == expected)
+                    {
+                        self.items.push_back(ClipboardEntry::Image {
+                            width,
+                            height,
+                            fingerprint,
+                        });
                     }
                 }
             }
@@ -131,18 +129,9 @@ impl ClipboardHistory {
                 ClipboardEntry::Image {
                     width,
                     height,
-                    bytes,
                     fingerprint,
                 } => {
                     active_fps.insert(*fingerprint);
-                    if let Some(img_dir) = Self::images_dir() {
-                        let _ = std::fs::create_dir_all(&img_dir);
-                    }
-                    if let Some(img_path) = Self::image_file_path(*fingerprint) {
-                        if !img_path.exists() {
-                            let _ = std::fs::write(img_path, bytes);
-                        }
-                    }
                     persisted.push(PersistedEntry::Image {
                         width: *width,
                         height: *height,
@@ -171,6 +160,24 @@ impl ClipboardHistory {
                 }
             }
         }
+    }
+
+    pub fn load_image_bytes(width: usize, height: usize, fingerprint: u64) -> Option<Vec<u8>> {
+        let path = Self::image_file_path(fingerprint)?;
+        let bytes = std::fs::read(path).ok()?;
+        (bytes.len() == width.saturating_mul(height).saturating_mul(4)).then_some(bytes)
+    }
+
+    fn save_image_bytes(fingerprint: u64, bytes: &[u8]) -> bool {
+        let Some(path) = Self::image_file_path(fingerprint) else {
+            return false;
+        };
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+        }
+        std::fs::write(path, bytes).is_ok()
     }
 
     /// Polls the system clipboard and records any new text or image entry.
@@ -212,7 +219,7 @@ impl ClipboardHistory {
         if let Ok(img) = cb.get_image() {
             let bytes = img.bytes.into_owned();
             let fp = fingerprint_image(img.width, img.height, &bytes);
-            if self.last_image_fp != Some(fp) {
+            if self.last_image_fp != Some(fp) && Self::save_image_bytes(fp, &bytes) {
                 self.last_image_fp = Some(fp);
                 self.last_text = None;
                 self.items.retain(|existing| {
@@ -221,7 +228,6 @@ impl ClipboardHistory {
                 self.items.push_front(ClipboardEntry::Image {
                     width: img.width,
                     height: img.height,
-                    bytes,
                     fingerprint: fp,
                 });
                 while self.items.len() > MAX_CLIPBOARD_ITEMS {
@@ -250,9 +256,10 @@ impl ClipboardHistory {
             ClipboardEntry::Image {
                 width,
                 height,
-                bytes,
                 fingerprint,
             } => {
+                let bytes = Self::load_image_bytes(*width, *height, *fingerprint)
+                    .ok_or_else(|| "Clipboard image is unavailable".to_string())?;
                 let cb = self
                     .clipboard
                     .as_mut()
@@ -260,7 +267,7 @@ impl ClipboardHistory {
                 cb.set_image(ImageData {
                     width: *width,
                     height: *height,
-                    bytes: Cow::Borrowed(bytes),
+                    bytes: Cow::Owned(bytes),
                 })
                 .map_err(|e| format!("Failed to copy image: {e}"))?;
                 self.last_image_fp = Some(*fingerprint);
