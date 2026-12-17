@@ -1,6 +1,31 @@
+use crate::io_util;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{mpsc, OnceLock};
+
+const MAX_QUERY_USAGE_ENTRIES: usize = 500;
+
+static STATE_WRITER: OnceLock<mpsc::Sender<(PathBuf, String)>> = OnceLock::new();
+
+fn state_writer() -> &'static mpsc::Sender<(PathBuf, String)> {
+    STATE_WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(PathBuf, String)>();
+        std::thread::spawn(move || {
+            while let Ok(mut latest) = rx.recv() {
+                // Coalesce rapid updates and only persist the newest snapshot.
+                while let Ok(next) = rx.try_recv() {
+                    latest = next;
+                }
+                let (path, json) = latest;
+                if let Err(e) = io_util::atomic_write(&path, json.as_bytes()) {
+                    io_util::log_error("store.save_async", e);
+                }
+            }
+        });
+        tx
+    })
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppStore {
@@ -14,31 +39,42 @@ pub struct AppStore {
 
 impl AppStore {
     fn state_path() -> Option<PathBuf> {
-        let base = std::env::var("APPDATA")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .ok()?;
-        Some(PathBuf::from(base).join("raycast-rs").join("state.json"))
+        Some(io_util::data_dir()?.join("state.json"))
     }
 
     pub fn load() -> Self {
         let Some(path) = Self::state_path() else {
             return Self::default();
         };
-        let Ok(contents) = std::fs::read_to_string(path) else {
-            return Self::default();
+        let contents = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    io_util::log_error("store.load", e);
+                }
+                return Self::default();
+            }
         };
-        serde_json::from_str(&contents).unwrap_or_default()
+        match serde_json::from_str(&contents) {
+            Ok(store) => store,
+            Err(e) => {
+                io_util::log_error("store.parse", e);
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) {
         let Some(path) = Self::state_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+        match serde_json::to_string_pretty(self) {
+            Ok(json) => {
+                if let Err(e) = io_util::atomic_write(&path, json.as_bytes()) {
+                    io_util::log_error("store.save", e);
+                }
+            }
+            Err(e) => io_util::log_error("store.serialize", e),
         }
     }
 
@@ -46,15 +82,12 @@ impl AppStore {
         let Some(path) = Self::state_path() else {
             return;
         };
-        let Ok(json) = serde_json::to_string_pretty(self) else {
-            return;
-        };
-        std::thread::spawn(move || {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        match serde_json::to_string_pretty(self) {
+            Ok(json) => {
+                let _ = state_writer().send((path, json));
             }
-            let _ = std::fs::write(path, json);
-        });
+            Err(e) => io_util::log_error("store.serialize", e),
+        }
     }
 
     pub fn key_for_path(path: &std::path::Path) -> String {
@@ -83,12 +116,27 @@ impl AppStore {
         (total, by_query)
     }
 
+    fn prune_query_usage(&mut self) {
+        if self.query_usage.len() <= MAX_QUERY_USAGE_ENTRIES {
+            return;
+        }
+        let mut entries: Vec<(String, u32)> = self
+            .query_usage
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries.truncate(MAX_QUERY_USAGE_ENTRIES);
+        self.query_usage = entries.into_iter().collect();
+    }
+
     pub fn record_selection(&mut self, item_key: &str, query: &str) {
         *self.usage_counts.entry(item_key.to_string()).or_insert(0) += 1;
         let q = query.trim();
         if !q.is_empty() {
             let qk = Self::query_item_key(q, item_key);
             *self.query_usage.entry(qk).or_insert(0) += 1;
+            self.prune_query_usage();
         }
         self.save_async();
     }
@@ -101,18 +149,18 @@ impl AppStore {
     pub fn hide_app(&mut self, path: &std::path::Path) {
         let key = Self::key_for_path(path);
         self.hidden_apps.insert(key);
-        self.save();
+        self.save_async();
     }
 
     pub fn unhide_app(&mut self, path: &std::path::Path) {
         let key = Self::key_for_path(path);
         self.hidden_apps.remove(&key);
-        self.save();
+        self.save_async();
     }
 
     pub fn toggle_dark_mode(&mut self) -> bool {
         self.dark_mode = !self.dark_mode;
-        self.save();
+        self.save_async();
         self.dark_mode
     }
 }
@@ -141,7 +189,7 @@ pub fn score_with_usage_and_running(
 
 #[cfg(test)]
 mod tests {
-    use super::{score_with_usage, score_with_usage_and_running, AppStore};
+    use super::{score_with_usage, score_with_usage_and_running, AppStore, MAX_QUERY_USAGE_ENTRIES};
     use std::path::Path;
 
     #[test]
@@ -153,6 +201,17 @@ mod tests {
         assert!(store.is_hidden(p));
         store.hidden_apps.remove(&AppStore::key_for_path(p));
         assert!(!store.is_hidden(p));
+    }
+
+    #[test]
+    fn prunes_query_usage_when_over_limit() {
+        let mut store = AppStore::default();
+        for i in 0..(MAX_QUERY_USAGE_ENTRIES + 50) {
+            store.query_usage.insert(format!("q{i}::app"), (i as u32) + 1);
+        }
+        store.prune_query_usage();
+        assert_eq!(store.query_usage.len(), MAX_QUERY_USAGE_ENTRIES);
+        assert!(store.query_usage.contains_key(&format!("q{}::app", MAX_QUERY_USAGE_ENTRIES + 49)));
     }
 
     #[test]

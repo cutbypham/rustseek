@@ -1,3 +1,4 @@
+use crate::io_util;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -51,21 +52,28 @@ impl AppEntry {
 }
 
 fn apps_cache_path() -> Option<PathBuf> {
-    let base = std::env::var("APPDATA")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()?;
-    Some(PathBuf::from(base).join("raycast-rs").join("apps_cache.json"))
+    Some(io_util::data_dir()?.join("apps_cache.json"))
 }
 
 pub fn load_cached_apps() -> Vec<AppEntry> {
     let Some(path) = apps_cache_path() else {
         return Vec::new();
     };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(r) => r,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                io_util::log_error("indexer.load_cache", e);
+            }
+            return Vec::new();
+        }
     };
-    let Ok(mut entries) = serde_json::from_str::<Vec<AppEntry>>(&raw) else {
-        return Vec::new();
+    let mut entries = match serde_json::from_str::<Vec<AppEntry>>(&raw) {
+        Ok(e) => e,
+        Err(e) => {
+            io_util::log_error("indexer.parse_cache", e);
+            return Vec::new();
+        }
     };
     for e in &mut entries {
         e.populate_derived();
@@ -77,13 +85,14 @@ pub fn save_cached_apps(apps: &[AppEntry]) {
     let Some(path) = apps_cache_path() else {
         return;
     };
-    let Ok(json) = serde_json::to_string(apps) else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    match serde_json::to_string(apps) {
+        Ok(json) => {
+            if let Err(e) = io_util::atomic_write(&path, json.as_bytes()) {
+                io_util::log_error("indexer.save_cache", e);
+            }
+        }
+        Err(e) => io_util::log_error("indexer.serialize_cache", e),
     }
-    let _ = std::fs::write(path, json);
 }
 
 /// Scans standard Windows Start Menu directories and Desktop for `.lnk`, `.url`, and `.exe` entries.
@@ -109,6 +118,10 @@ pub fn discover_apps() -> Vec<AppEntry> {
 
     if let Ok(user_profile) = std::env::var("USERPROFILE") {
         search_roots.push((PathBuf::from(user_profile).join("Desktop"), "Desktop"));
+    }
+
+    if let Ok(public_dir) = std::env::var("PUBLIC") {
+        search_roots.push((PathBuf::from(public_dir).join("Desktop"), "Desktop"));
     }
 
     for (root, category) in search_roots {
@@ -141,12 +154,22 @@ pub fn discover_apps() -> Vec<AppEntry> {
                 continue;
             }
 
-            let dedup_key = name.to_ascii_lowercase();
+            #[cfg(target_os = "windows")]
+            let target = resolve_launch_target(path);
+            #[cfg(not(target_os = "windows"))]
+            let target: Option<LaunchTarget> = None;
+
+            let target_id = target
+                .as_ref()
+                .and_then(|t| {
+                    t.full_path
+                        .as_deref()
+                        .or(t.package_family.as_deref())
+                        .or((!t.file_name.is_empty()).then_some(t.file_name.as_str()))
+                })
+                .unwrap_or("");
+            let dedup_key = format!("{}|{target_id}", name.to_ascii_lowercase());
             if seen_names.insert(dedup_key) {
-                #[cfg(target_os = "windows")]
-                let target = resolve_launch_target(path);
-                #[cfg(not(target_os = "windows"))]
-                let target = None;
                 entries.push(AppEntry::new(
                     name,
                     path.to_path_buf(),
@@ -261,13 +284,18 @@ fn discover_packaged_apps(entries: &mut Vec<AppEntry>, seen_names: &mut HashSet<
                 continue;
             }
 
-            let dedup_key = name.to_ascii_lowercase();
+            let target = parse_packaged_app_target(&app_id);
+            let target_id = target
+                .as_ref()
+                .and_then(|t| t.package_family.as_deref())
+                .unwrap_or(&app_id);
+            let dedup_key = format!("{}|{target_id}", name.to_ascii_lowercase());
             if seen_names.insert(dedup_key) {
                 entries.push(AppEntry::new(
                     name,
                     PathBuf::from(format!("{APPS_FOLDER_PREFIX}{app_id}")),
                     "Application".to_string(),
-                    parse_packaged_app_target(&app_id),
+                    target,
                 ));
             }
         }

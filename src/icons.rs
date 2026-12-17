@@ -1,10 +1,13 @@
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
+const MAX_CACHED_ICONS: usize = 256;
+
 pub struct IconCache {
     textures: HashMap<PathBuf, Option<TextureHandle>>,
+    order: VecDeque<PathBuf>,
     pending: HashSet<PathBuf>,
     req_tx: mpsc::Sender<PathBuf>,
     res_rx: mpsc::Receiver<(PathBuf, Option<ColorImage>)>,
@@ -45,6 +48,7 @@ impl IconCache {
 
         Self {
             textures: HashMap::new(),
+            order: VecDeque::new(),
             pending: HashSet::new(),
             req_tx,
             res_rx,
@@ -61,7 +65,17 @@ impl IconCache {
                     TextureOptions::LINEAR,
                 )
             });
+            if !self.textures.contains_key(&path) {
+                self.order.push_back(path.clone());
+            }
             self.textures.insert(path, handle);
+            while self.textures.len() > MAX_CACHED_ICONS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.textures.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
         }
     }
 
@@ -102,14 +116,9 @@ fn extract_icon_image(path: &Path) -> Option<ColorImage> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::Interface;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-        IPersistFile, STGM_READ,
+        CoCreateInstance, CLSCTX_INPROC_SERVER, IPersistFile, STGM_READ,
     };
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
-
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
 
     const APPS_FOLDER_PREFIX: &str = r"shell:AppsFolder\";
     let raw = path.to_string_lossy();
