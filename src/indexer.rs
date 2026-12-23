@@ -350,15 +350,6 @@ pub fn launch_or_focus_app(path: &Path) -> Result<(), String> {
 
 /// Launches a file, shortcut, or `shell:AppsFolder\<AppID>` entry directly via Win32 COM / `ShellExecuteW`.
 pub fn launch_path(path: &Path) -> Result<(), String> {
-    launch_path_with_elevation(path, false)
-}
-
-/// Launches a file or shortcut with administrator elevation (`runas` verb / UAC prompt).
-pub fn launch_path_as_admin(path: &Path) -> Result<(), String> {
-    launch_path_with_elevation(path, true)
-}
-
-fn launch_path_with_elevation(path: &Path, as_admin: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -369,9 +360,6 @@ fn launch_path_with_elevation(path: &Path, as_admin: bool) -> Result<(), String>
         if raw.len() > APPS_FOLDER_PREFIX.len()
             && raw[..APPS_FOLDER_PREFIX.len()].eq_ignore_ascii_case(APPS_FOLDER_PREFIX)
         {
-            if as_admin {
-                return Err("Running Store/packaged apps as admin is not supported".to_string());
-            }
             let app_id = &raw[APPS_FOLDER_PREFIX.len()..];
             if activate_packaged_app(app_id).is_ok() {
                 return Ok(());
@@ -402,21 +390,11 @@ fn launch_path_with_elevation(path: &Path, as_admin: bool) -> Result<(), String>
             return Ok(());
         }
 
-        let wide_verb: Option<Vec<u16>> = as_admin.then(|| {
-            std::ffi::OsStr::new("runas")
-                .encode_wide()
-                .chain(Some(0))
-                .collect()
-        });
-        let verb_ptr = wide_verb
-            .as_ref()
-            .map_or(std::ptr::null(), |v| v.as_ptr());
-
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let res = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
-                verb_ptr,
+                std::ptr::null(),
                 wide.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
@@ -424,22 +402,16 @@ fn launch_path_with_elevation(path: &Path, as_admin: bool) -> Result<(), String>
             )
         };
         if (res as isize) <= 32 {
-            let code = res as isize;
-            if as_admin && code == 5 {
-                return Err("Admin launch cancelled or access denied".to_string());
-            }
-            let prefix = if as_admin {
-                "Failed to launch as admin"
-            } else {
-                "Failed to launch"
-            };
-            return Err(format!("{prefix} {} (code {code})", path.display()));
+            return Err(format!(
+                "Failed to launch {} (code {})",
+                path.display(),
+                res as isize
+            ));
         }
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = as_admin;
         Err(format!("Unsupported OS for launching {}", path.display()))
     }
 }
