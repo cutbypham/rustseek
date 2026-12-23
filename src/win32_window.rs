@@ -44,8 +44,7 @@ pub fn configure_win32_window(hwnd: Option<isize>) {
     let _ = hwnd;
 }
 
-/// Centers the launcher window on the monitor currently containing the mouse cursor
-/// (falling back to the primary monitor if monitor info is unavailable).
+/// Centers the launcher window on the primary (main) monitor's work area.
 pub fn center_win32_window(hwnd: Option<isize>) {
     #[cfg(target_os = "windows")]
     if let Some(h) = hwnd {
@@ -63,11 +62,10 @@ pub fn center_win32_window(hwnd: Option<isize>) {
             dw_flags: u32,
         }
 
-        const MONITOR_DEFAULTTONEAREST: u32 = 2;
+        const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
 
         #[link(name = "user32")]
         unsafe extern "system" {
-            fn GetCursorPos(lp_point: *mut POINT) -> i32;
             fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> *mut std::ffi::c_void;
             fn GetMonitorInfoW(h_monitor: *mut std::ffi::c_void, lpmi: *mut MonitorInfo) -> i32;
         }
@@ -91,29 +89,26 @@ pub fn center_win32_window(hwnd: Option<isize>) {
                     bottom: GetSystemMetrics(SM_CYSCREEN),
                 };
 
-                let mut pt = POINT { x: 0, y: 0 };
-                if GetCursorPos(&mut pt) != 0 {
-                    let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-                    if !hmon.is_null() {
-                        let mut mi = MonitorInfo {
-                            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
-                            rc_monitor: RECT {
-                                left: 0,
-                                top: 0,
-                                right: 0,
-                                bottom: 0,
-                            },
-                            rc_work: RECT {
-                                left: 0,
-                                top: 0,
-                                right: 0,
-                                bottom: 0,
-                            },
-                            dw_flags: 0,
-                        };
-                        if GetMonitorInfoW(hmon, &mut mi) != 0 {
-                            work = mi.rc_work;
-                        }
+                let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+                if !hmon.is_null() {
+                    let mut mi = MonitorInfo {
+                        cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                        rc_monitor: RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        },
+                        rc_work: RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        },
+                        dw_flags: 0,
+                    };
+                    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                        work = mi.rc_work;
                     }
                 }
 
