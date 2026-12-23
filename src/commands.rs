@@ -74,6 +74,14 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         cpl_file: None,
     },
     BuiltinCommand {
+        id: "settings_default_apps",
+        title: "Default Apps",
+        subtitle: "Windows Settings · Set defaults for file types & apps",
+        badge: "Windows",
+        settings_uri: Some("ms-settings:defaultapps"),
+        cpl_file: None,
+    },
+    BuiltinCommand {
         id: "settings_home",
         title: "Windows Settings",
         subtitle: "Open Windows Settings",
