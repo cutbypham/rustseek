@@ -66,8 +66,20 @@ fn user_agent() -> String {
     format!("rustseek/{CURRENT_VERSION}")
 }
 
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .build(),
+        )
+        .build()
+        .new_agent()
+}
+
 pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
-    let response = ureq::get(LATEST_API_URL)
+    let response = http_agent()
+        .get(LATEST_API_URL)
         .header("User-Agent", &user_agent())
         .header("Accept", "application/vnd.github+json")
         .call()
@@ -154,7 +166,8 @@ fn parse_expected_sha256(checksums_text: &str, target_file: &str) -> Option<Stri
 }
 
 fn fetch_expected_sha256(checksums_url: &str, installer_name: &str) -> Result<Option<String>, String> {
-    let response = ureq::get(checksums_url)
+    let response = http_agent()
+        .get(checksums_url)
         .header("User-Agent", &user_agent())
         .call()
         .map_err(|e| format!("Failed to fetch SHA-256 checksums: {e}"))?;
@@ -192,7 +205,8 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<(), String> {
     let part_path = std::env::temp_dir().join(format!("rustseek-setup-{safe_ver}-{pid}.exe.part"));
     let dest_path = std::env::temp_dir().join(format!("rustseek-setup-{safe_ver}-{pid}.exe"));
 
-    let response = ureq::get(url)
+    let response = http_agent()
+        .get(url)
         .header("User-Agent", &user_agent())
         .call()
         .map_err(|e| {
