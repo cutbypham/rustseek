@@ -5,8 +5,8 @@ use crate::commands::{open_settings_uri, power_action, turn_off_display, BUILTIN
 use crate::hotkey::{paste_ctrl_v, start_hotkey_listener, stop_hotkey_listener, HotkeyEvent};
 use crate::icons::{windows_settings_icon_path, IconCache};
 use crate::indexer::{
-    discover_apps, launch_path, load_cached_apps, snapshot_running_apps, try_focus_running_app,
-    AppEntry, LaunchTarget, RunningApps,
+    discover_apps, launch_path, launch_path_as_admin, load_cached_apps, snapshot_running_apps,
+    try_focus_running_app, AppEntry, LaunchTarget, RunningApps,
 };
 use crate::store::{score_with_usage, score_with_usage_and_running, AppStore};
 use crate::updater::{
@@ -43,6 +43,7 @@ const APP_SHORTCUTS: &[(&str, &str)] = &[
     ("Alt + J / K", "Move selection up / down"),
     ("Ctrl + 1..9", "Quick-select and run item 1–9"),
     ("Enter", "Open app, copy result, or toggle setting"),
+    ("Alt + Enter", "Run selected app as administrator"),
     ("Esc", "Hide launcher (or Back from sub-views)"),
 ];
 
@@ -50,6 +51,7 @@ const APP_SHORTCUTS: &[(&str, &str)] = &[
 enum KeyboardAction {
     None,
     Enter,
+    EnterAdmin,
     Escape,
     HideSelected,
     ToggleClipboard,
@@ -752,7 +754,7 @@ impl RaycastApp {
             .collect()
     }
 
-    fn execute_search_result(&mut self, result: SearchResult, ctx: &egui::Context) {
+    fn execute_search_result(&mut self, result: SearchResult, ctx: &egui::Context, as_admin: bool) {
         match result.kind {
             ResultKind::Calculator { result: val } => match self.clipboard.set_text(&val) {
                 Ok(()) => {
@@ -829,14 +831,23 @@ impl RaycastApp {
             ResultKind::App { path, target } => {
                 let key = AppStore::key_for_path(&path);
                 let query_snapshot = self.query.clone();
-                let focused = try_focus_running_app(target.as_ref(), &path);
+                let focused = if as_admin {
+                    false
+                } else {
+                    try_focus_running_app(target.as_ref(), &path)
+                };
                 self.hide_window(ctx);
                 self.store.record_selection(&key, &query_snapshot);
                 if !focused {
                     let toast_arc = Arc::clone(&self.pending_toast);
                     let ctx_clone = ctx.clone();
                     std::thread::spawn(move || {
-                        if let Err(e) = launch_path(&path) {
+                        let res = if as_admin {
+                            launch_path_as_admin(&path)
+                        } else {
+                            launch_path(&path)
+                        };
+                        if let Err(e) = res {
                             if let Ok(mut t) = toast_arc.lock() {
                                 *t = Some(e);
                             }
@@ -896,7 +907,11 @@ impl RaycastApp {
                     self.scroll_to_selection = true;
                 }
                 if i.key_pressed(Key::Enter) {
-                    action = KeyboardAction::Enter;
+                    action = if i.modifiers.alt {
+                        KeyboardAction::EnterAdmin
+                    } else {
+                        KeyboardAction::Enter
+                    };
                 }
 
                 if i.modifiers.ctrl {
@@ -1051,7 +1066,8 @@ impl eframe::App for RaycastApp {
             self.selected_index = item_count - 1;
         }
 
-        match self.read_keyboard_action(&ctx, item_count) {
+        let keyboard_action = self.read_keyboard_action(&ctx, item_count);
+        match keyboard_action {
             KeyboardAction::Escape => {
                 if matches!(self.mode, Mode::HiddenApps | Mode::Shortcuts) {
                     self.mode = Mode::Search;
@@ -1096,12 +1112,13 @@ impl eframe::App for RaycastApp {
                 }
                 Mode::Shortcuts | Mode::Clipboard => {}
             },
-            KeyboardAction::Enter => match self.mode {
+            KeyboardAction::Enter | KeyboardAction::EnterAdmin => match self.mode {
                 Mode::Search => {
+                    let as_admin = matches!(keyboard_action, KeyboardAction::EnterAdmin);
                     if let Some(selected) =
                         self.cached_search_results.get(self.selected_index).cloned()
                     {
-                        self.execute_search_result(selected, &ctx);
+                        self.execute_search_result(selected, &ctx, as_admin);
                         self.results_dirty = true;
                     }
                 }
@@ -1385,7 +1402,7 @@ impl eframe::App for RaycastApp {
                                 if let Some((path, title)) = hide_item {
                                     self.hide_app_entry(&path, &title);
                                 } else if let Some(item) = clicked_item {
-                                    self.execute_search_result(item, &ctx);
+                                    self.execute_search_result(item, &ctx, false);
                                     self.results_dirty = true;
                                 }
                             }
