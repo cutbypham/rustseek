@@ -165,7 +165,7 @@ impl AppStore {
     }
 }
 
-pub const RUNNING_SCORE_BOOST: i64 = 400;
+pub const RUNNING_SCORE_BOOST: i64 = 180;
 
 /// Computes a popularity-boosted fuzzy score using both overall launch count
 /// and query-specific selection count.

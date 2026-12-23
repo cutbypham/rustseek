@@ -1916,7 +1916,8 @@ fn render_result_row(
 }
 
 /// Matches `query` against `title` using pre-computed lowercase `acronym_lower` and `q_compact`
-/// with zero heap allocations on the search hot path.
+/// with tiered match-quality bonuses so exact/prefix/word-prefix/substring matches always
+/// outrank weak scattered fuzzy subsequences (even when the weak match is running).
 fn fuzzy_match_precomputed(
     matcher: &SkimMatcherV2,
     title: &str,
@@ -1924,7 +1925,27 @@ fn fuzzy_match_precomputed(
     query: &str,
     q_compact: &str,
 ) -> Option<i64> {
-    let direct = matcher.fuzzy_match(title, query);
+    let q_lower = query.to_lowercase();
+    let title_lower = title.to_lowercase();
+
+    let direct = matcher.fuzzy_match(title, query).map(|raw| {
+        let tier_bonus = if title_lower == q_lower {
+            1000
+        } else if title_lower.starts_with(&q_lower) {
+            600
+        } else if title_lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| !word.is_empty() && word.starts_with(&q_lower))
+        {
+            400
+        } else if title_lower.contains(&q_lower) {
+            250
+        } else {
+            0
+        };
+        raw + tier_bonus
+    });
+
     let acronym_score = if !q_compact.is_empty() && acronym_lower.starts_with(q_compact) {
         Some(120 + (q_compact.len() as i64 * 20))
     } else if !q_compact.is_empty() {
@@ -1987,6 +2008,7 @@ fn configure_theme_style(ctx: &egui::Context, dark: bool) {
 #[cfg(test)]
 mod tests {
     use super::fuzzy_match_with_acronym;
+    use crate::store::score_with_usage_and_running;
     use fuzzy_matcher::skim::SkimMatcherV2;
 
     #[test]
@@ -1994,5 +2016,40 @@ mod tests {
         let matcher = SkimMatcherV2::default();
         assert!(fuzzy_match_with_acronym(&matcher, "Path of Exile 2", "poe 2").is_some());
         assert!(fuzzy_match_with_acronym(&matcher, "Path of Exile 2", "poe2").is_some());
+    }
+
+    #[test]
+    fn prefix_match_beats_running_weak_fuzzy_match() {
+        let matcher = SkimMatcherV2::default();
+        let neovim = fuzzy_match_with_acronym(&matcher, "Neovim", "neo").unwrap();
+        let davinci = fuzzy_match_with_acronym(&matcher, "DaVinci Resolve", "neo").unwrap();
+        let proxy =
+            fuzzy_match_with_acronym(&matcher, "Blackmagic Proxy Generator", "neo").unwrap();
+
+        let neovim_score = score_with_usage_and_running(neovim, 0, 0, false);
+        let davinci_score = score_with_usage_and_running(davinci, 10, 0, true);
+        let proxy_score = score_with_usage_and_running(proxy, 10, 0, true);
+
+        assert!(
+            neovim_score > davinci_score,
+            "Neovim ({neovim_score}) should outrank running DaVinci Resolve ({davinci_score})"
+        );
+        assert!(
+            neovim_score > proxy_score,
+            "Neovim ({neovim_score}) should outrank running Blackmagic Proxy Generator ({proxy_score})"
+        );
+    }
+
+    #[test]
+    fn exact_beats_prefix_beats_word_prefix_beats_fuzzy() {
+        let matcher = SkimMatcherV2::default();
+        let exact = fuzzy_match_with_acronym(&matcher, "Neo", "neo").unwrap();
+        let prefix = fuzzy_match_with_acronym(&matcher, "Neovim", "neo").unwrap();
+        let word_prefix = fuzzy_match_with_acronym(&matcher, "Open Neo", "neo").unwrap();
+        let fuzzy = fuzzy_match_with_acronym(&matcher, "DaVinci Resolve", "neo").unwrap();
+
+        assert!(exact > prefix);
+        assert!(prefix > word_prefix);
+        assert!(word_prefix > fuzzy);
     }
 }
