@@ -122,6 +122,14 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         cpl_file: None,
     },
     BuiltinCommand {
+        id: "restart_explorer",
+        title: "Restart Explorer",
+        subtitle: "Force-restart Windows Explorer (taskbar & desktop shell)",
+        badge: "System",
+        settings_uri: None,
+        cpl_file: None,
+    },
+    BuiltinCommand {
         id: "settings_sound",
         title: "Sound Settings",
         subtitle: "Windows Settings · Audio output & input devices",
@@ -292,6 +300,29 @@ pub fn power_action(flag: &str) -> Result<(), String> {
     {
         let _ = flag;
         Err("Power commands are only supported on Windows".to_string())
+    }
+}
+
+pub fn restart_explorer() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/IM", "explorer.exe"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("Failed to stop explorer.exe: {e}"))?;
+
+        std::process::Command::new("explorer.exe")
+            .spawn()
+            .map_err(|e| format!("Failed to start explorer.exe: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Restarting Explorer is only supported on Windows".to_string())
     }
 }
 

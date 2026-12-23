@@ -1,7 +1,9 @@
 use crate::autostart;
 use crate::calculator::evaluate_if_math;
 use crate::clipboard::{ClipboardEntry, ClipboardHistory};
-use crate::commands::{open_settings_uri, power_action, turn_off_display, BUILTIN_COMMANDS};
+use crate::commands::{
+    open_settings_uri, power_action, restart_explorer, turn_off_display, BUILTIN_COMMANDS,
+};
 use crate::hotkey::{paste_ctrl_v, start_hotkey_listener, stop_hotkey_listener, HotkeyEvent};
 use crate::icons::{windows_settings_icon_path, IconCache};
 use crate::indexer::{
@@ -815,6 +817,19 @@ impl RaycastApp {
                             Err(e) => self.set_toast(e),
                         }
                     }
+                    "restart_explorer" => {
+                        self.set_toast("Restarting Explorer...");
+                        let toast_arc = Arc::clone(&self.pending_toast);
+                        let ctx_clone = ctx.clone();
+                        std::thread::spawn(move || {
+                            if let Err(e) = restart_explorer() {
+                                if let Ok(mut t) = toast_arc.lock() {
+                                    *t = Some(e);
+                                }
+                                ctx_clone.request_repaint();
+                            }
+                        });
+                    }
                     other => {
                         if let Some(cmd) = BUILTIN_COMMANDS.iter().find(|c| c.id == other) {
                             if let Some(uri) = cmd.settings_uri {
@@ -1342,6 +1357,11 @@ impl eframe::App for RaycastApp {
                                                 text: "R",
                                                 bg: palette.pill_green_bg,
                                                 fg: palette.pill_green_fg,
+                                            },
+                                            "restart_explorer" => RowIcon::Glyph {
+                                                text: "EX",
+                                                bg: palette.pill_yellow_bg,
+                                                fg: palette.pill_yellow_fg,
                                             },
                                             "keyboard_shortcuts" => RowIcon::Glyph {
                                                 text: "?",
