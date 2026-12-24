@@ -73,6 +73,7 @@ mod win32_hook {
     static WIN_DOWN: AtomicBool = AtomicBool::new(false);
     static OTHER_KEY_PRESSED: AtomicBool = AtomicBool::new(false);
     const INJECTED_TAG: usize = 0x5241_5943;
+    const LLKHF_INJECTED: u32 = 0x10;
     const MENU_MASK_KEY: u16 = 0xE8;
     const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
     const WM_QUIT: u32 = 0x0012;
@@ -114,7 +115,9 @@ mod win32_hook {
         unsafe {
             if code == HC_ACTION as i32 {
                 let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
-                if kb.dwExtraInfo == INJECTED_TAG {
+                // Ignore all synthetic key events (ours and other remappers like RustSpace)
+                // so we only react to physical keypresses.
+                if kb.dwExtraInfo == INJECTED_TAG || (kb.flags & LLKHF_INJECTED) != 0 {
                     return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
                 }
 
