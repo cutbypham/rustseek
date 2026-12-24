@@ -808,8 +808,8 @@ impl RaycastApp {
                     }
                     "power_shutdown" | "power_restart" | "power_cancel" => {
                         let (flag, msg) = match id {
-                            "power_shutdown" => ("/s", "Shutting down in 10s - run Cancel Shutdown to abort"),
-                            "power_restart" => ("/r", "Restarting in 10s - run Cancel Shutdown to abort"),
+                            "power_shutdown" => ("/s", "Shutting down in 3s - run Cancel Shutdown to abort"),
+                            "power_restart" => ("/r", "Restarting in 3s - run Cancel Shutdown to abort"),
                             _ => ("/a", "Cancelled pending shutdown / restart"),
                         };
                         match power_action(flag) {

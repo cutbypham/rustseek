@@ -108,7 +108,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand {
         id: "power_shutdown",
         title: "Shut Down",
-        subtitle: "Shut down the PC in 10 seconds (use Cancel Shutdown to abort)",
+        subtitle: "Shut down the PC in 3 seconds (use Cancel Shutdown to abort)",
         badge: "Power",
         settings_uri: None,
         cpl_file: None,
@@ -116,7 +116,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand {
         id: "power_restart",
         title: "Restart",
-        subtitle: "Restart the PC in 10 seconds (use Cancel Shutdown to abort)",
+        subtitle: "Restart the PC in 3 seconds (use Cancel Shutdown to abort)",
         badge: "Power",
         settings_uri: None,
         cpl_file: None,
@@ -287,7 +287,7 @@ pub fn turn_off_display() -> Result<(), String> {
 }
 
 /// Runs `shutdown.exe` with the given flag: `/s` (shut down), `/r` (restart) or `/a` (abort).
-/// Shut down / restart use a 10 second delay so an accidental Enter can be cancelled.
+/// Shut down / restart use a 3 second delay so an accidental Enter can be cancelled.
 pub fn power_action(flag: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -297,7 +297,7 @@ pub fn power_action(flag: &str) -> Result<(), String> {
         let mut cmd = std::process::Command::new("shutdown");
         cmd.arg(flag);
         if flag != "/a" {
-            cmd.args(["/t", "10"]);
+            cmd.args(["/t", "3"]);
         }
         cmd.creation_flags(CREATE_NO_WINDOW)
             .spawn()
