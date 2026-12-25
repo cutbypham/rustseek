@@ -2,21 +2,31 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::SystemTime;
 
 const MAX_CACHED_ICONS: usize = 256;
 
+struct CachedIcon {
+    texture: Option<TextureHandle>,
+    mtime: Option<SystemTime>,
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
 pub struct IconCache {
-    textures: HashMap<PathBuf, Option<TextureHandle>>,
+    textures: HashMap<PathBuf, CachedIcon>,
     order: VecDeque<PathBuf>,
     pending: HashSet<PathBuf>,
     req_tx: mpsc::Sender<PathBuf>,
-    res_rx: mpsc::Receiver<(PathBuf, Option<ColorImage>)>,
+    res_rx: mpsc::Receiver<(PathBuf, Option<ColorImage>, Option<SystemTime>)>,
 }
 
 impl IconCache {
     pub fn new(ctx: egui::Context) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<PathBuf>();
-        let (res_tx, res_rx) = mpsc::channel::<(PathBuf, Option<ColorImage>)>();
+        let (res_tx, res_rx) = mpsc::channel::<(PathBuf, Option<ColorImage>, Option<SystemTime>)>();
 
         std::thread::spawn(move || {
             #[cfg(target_os = "windows")]
@@ -37,8 +47,9 @@ impl IconCache {
                     }
                 }
                 for path in batch {
+                    let mtime = file_mtime(&path);
                     let img = extract_icon_image(&path);
-                    if res_tx.send((path, img)).is_err() {
+                    if res_tx.send((path, img, mtime)).is_err() {
                         return;
                     }
                 }
@@ -56,9 +67,9 @@ impl IconCache {
     }
 
     pub fn poll_loaded(&mut self, ctx: &egui::Context) {
-        while let Ok((path, opt_img)) = self.res_rx.try_recv() {
+        while let Ok((path, opt_img, mtime)) = self.res_rx.try_recv() {
             self.pending.remove(&path);
-            let handle = opt_img.map(|img| {
+            let texture = opt_img.map(|img| {
                 ctx.load_texture(
                     format!("icon:{}", path.display()),
                     img,
@@ -68,7 +79,7 @@ impl IconCache {
             if !self.textures.contains_key(&path) {
                 self.order.push_back(path.clone());
             }
-            self.textures.insert(path, handle);
+            self.textures.insert(path, CachedIcon { texture, mtime });
             while self.textures.len() > MAX_CACHED_ICONS {
                 if let Some(evicted) = self.order.pop_front() {
                     self.textures.remove(&evicted);
@@ -81,7 +92,7 @@ impl IconCache {
 
     pub fn get_or_load(&mut self, _ctx: &egui::Context, path: &Path) -> Option<TextureHandle> {
         if let Some(cached) = self.textures.get(path) {
-            return cached.clone();
+            return cached.texture.clone();
         }
         if self.pending.insert(path.to_path_buf()) {
             let _ = self.req_tx.send(path.to_path_buf());
@@ -94,6 +105,34 @@ impl IconCache {
             if !self.textures.contains_key(&p) && self.pending.insert(p.clone()) {
                 let _ = self.req_tx.send(p);
             }
+        }
+    }
+
+    /// Drops icons whose file is no longer in `live_paths` or whose modification
+    /// timestamp changed since extraction, so only updated apps re-extract icons.
+    pub fn invalidate_changed(&mut self, live_paths: &HashSet<PathBuf>) {
+        let stale: Vec<PathBuf> = self
+            .textures
+            .iter()
+            .filter_map(|(path, entry)| {
+                if !live_paths.contains(path) {
+                    return Some(path.clone());
+                }
+                let current_mtime = file_mtime(path);
+                if current_mtime != entry.mtime {
+                    return Some(path.clone());
+                }
+                None
+            })
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let stale_set: HashSet<&PathBuf> = stale.iter().collect();
+        self.order.retain(|p| !stale_set.contains(p));
+        for p in &stale {
+            self.textures.remove(p);
+            self.pending.remove(p);
         }
     }
 }

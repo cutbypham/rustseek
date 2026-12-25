@@ -14,6 +14,7 @@ use crate::store::{score_with_usage, score_with_usage_and_running, AppStore};
 use crate::updater::{
     check_latest_release, download_and_launch_installer, ReleaseInfo, UpdateStatus, CURRENT_VERSION,
 };
+use crate::watcher::start_app_dir_watcher;
 use crate::win32_window::{
     center_win32_window, configure_win32_window, ensure_visible_and_focused_win32,
     extract_win32_hwnd, force_foreground_win32, is_win32_foreground, is_win32_visible,
@@ -177,7 +178,6 @@ pub struct RaycastApp {
     apps_updated: Arc<AtomicBool>,
     shared_running_apps: Arc<Mutex<RunningApps>>,
     running_apps_updated: Arc<AtomicBool>,
-    refresh_tx: mpsc::Sender<bool>,
     store: AppStore,
     icons: IconCache,
     builtin_icon_paths: HashMap<&'static str, PathBuf>,
@@ -214,45 +214,30 @@ impl RaycastApp {
         let apps_updated = Arc::new(AtomicBool::new(false));
         let update_status = Arc::new(Mutex::new(UpdateStatus::Idle));
         let pending_toast = Arc::new(Mutex::new(None));
-        let (refresh_tx, refresh_rx) = mpsc::channel::<bool>();
+        let (refresh_tx, refresh_rx) = mpsc::channel::<()>();
+        let watcher_tx = refresh_tx.clone();
 
         {
             let shared_clone = Arc::clone(&shared_apps);
             let updated_clone = Arc::clone(&apps_updated);
-            let toast_clone = Arc::clone(&pending_toast);
             let ctx_refresh = cc.egui_ctx.clone();
             std::thread::spawn(move || {
-                let mut last_scan = Instant::now() - Duration::from_secs(10);
-                loop {
-                    let mut manual = match refresh_rx.recv_timeout(Duration::from_secs(30)) {
-                        Ok(is_manual) => is_manual,
-                        Err(mpsc::RecvTimeoutError::Timeout) => false,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    };
-                    let signaled = manual || last_scan.elapsed() < Duration::from_secs(30);
-                    while let Ok(more_manual) = refresh_rx.try_recv() {
-                        manual |= more_manual;
-                    }
-                    if signaled && !manual && last_scan.elapsed() < Duration::from_secs(3) {
-                        continue;
-                    }
+                while refresh_rx.recv().is_ok() {
+                    while refresh_rx.try_recv().is_ok() {}
                     let fresh = discover_apps();
-                    let count = fresh.len();
                     if let Ok(mut guard) = shared_clone.lock() {
                         *guard = fresh;
                         updated_clone.store(true, Ordering::SeqCst);
-                        if manual {
-                            if let Ok(mut t) = toast_clone.lock() {
-                                *t = Some(format!("Indexed {count} apps"));
-                            }
+                        if is_win32_visible(hwnd) {
+                            ctx_refresh.request_repaint();
                         }
-                        ctx_refresh.request_repaint();
                     }
-                    last_scan = Instant::now();
                 }
             });
         }
-        let _ = refresh_tx.send(false);
+        // Run one initial scan on startup, then rely on kernel directory notifications.
+        let _ = refresh_tx.send(());
+        start_app_dir_watcher(watcher_tx);
 
         let initial_running = RunningApps::default();
         let shared_running_apps = Arc::new(Mutex::new(initial_running.clone()));
@@ -266,8 +251,12 @@ impl RaycastApp {
             let mut last_running = initial_running.clone();
             std::thread::spawn(move || {
                 loop {
-                    let _ = running_rx.recv_timeout(Duration::from_millis(1500));
+                    let signaled = running_rx.recv_timeout(Duration::from_millis(1500)).is_ok();
                     while running_rx.try_recv().is_ok() {}
+                    // Skip process/window enumeration while hidden to keep idle CPU near 0%.
+                    if !signaled && !is_win32_visible(hwnd) {
+                        continue;
+                    }
                     let fresh = snapshot_running_apps();
                     if fresh != last_running {
                         last_running = fresh.clone();
@@ -362,7 +351,6 @@ impl RaycastApp {
             apps_updated,
             shared_running_apps,
             running_apps_updated,
-            refresh_tx,
             store,
             icons,
             builtin_icon_paths,
@@ -781,10 +769,20 @@ impl RaycastApp {
                         self.selected_index = 0;
                         self.focus_search = true;
                     }
-                    "reload_apps" => {
-                        let _ = self.refresh_tx.send(true);
-                        self.set_toast("Refreshing applications...");
-                    }
+                    "clipboard_lowercase" => match self.clipboard.get_text() {
+                        Ok(text) if !text.is_empty() => {
+                            let lower = text.to_lowercase();
+                            match self.clipboard.set_text(&lower) {
+                                Ok(()) => {
+                                    self.set_toast("Copied lowercase text");
+                                    self.hide_window(ctx);
+                                }
+                                Err(e) => self.set_toast(e),
+                            }
+                        }
+                        Ok(_) => self.set_toast("Clipboard has no text"),
+                        Err(e) => self.set_toast(e),
+                    },
                     "start_with_windows" => self.toggle_autostart(),
                     "toggle_theme" => {
                         let dark = self.store.toggle_dark_mode();
@@ -973,6 +971,10 @@ impl eframe::App for RaycastApp {
                 std::mem::swap(&mut self.apps, &mut *guard);
                 self.results_dirty = true;
             }
+            let mut live_paths: std::collections::HashSet<PathBuf> =
+                self.apps.iter().map(|a| a.path.clone()).collect();
+            live_paths.extend(self.builtin_icon_paths.values().cloned());
+            self.icons.invalidate_changed(&live_paths);
             self.icons
                 .prewarm(self.apps.iter().take(24).map(|a| a.path.clone()));
         }
@@ -1348,15 +1350,15 @@ impl eframe::App for RaycastApp {
                                                 bg: palette.pill_blue_bg,
                                                 fg: palette.pill_blue_fg,
                                             },
+                                            "clipboard_lowercase" => RowIcon::Glyph {
+                                                text: "aa",
+                                                bg: palette.pill_blue_bg,
+                                                fg: palette.pill_blue_fg,
+                                            },
                                             "hidden_apps" => RowIcon::Glyph {
                                                 text: "H",
                                                 bg: palette.pill_red_bg,
                                                 fg: palette.pill_red_fg,
-                                            },
-                                            "reload_apps" => RowIcon::Glyph {
-                                                text: "R",
-                                                bg: palette.pill_green_bg,
-                                                fg: palette.pill_green_fg,
                                             },
                                             "restart_explorer" => RowIcon::Glyph {
                                                 text: "EX",

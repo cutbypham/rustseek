@@ -310,6 +310,15 @@ impl ClipboardHistory {
         }
     }
 
+    pub fn get_text(&mut self) -> Result<String, String> {
+        let cb = self
+            .clipboard
+            .as_mut()
+            .ok_or_else(|| "Clipboard unavailable".to_string())?;
+        cb.get_text()
+            .map_err(|_| "Clipboard has no text".to_string())
+    }
+
     pub fn set_text(&mut self, text: &str) -> Result<(), String> {
         let cb = self
             .clipboard

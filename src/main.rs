@@ -11,6 +11,7 @@ mod indexer;
 mod io_util;
 mod store;
 mod updater;
+mod watcher;
 mod win32_window;
 
 use app::RaycastApp;
